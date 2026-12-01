@@ -25,13 +25,16 @@ export function createServer({key,manager=new BrowserManager()}={}){
    if(url.pathname==="/health"&&request.method==="GET")return json(response,{ok:true});
    if(request.headers.origin||!authenticated(request,key))throw new WorkerError(401,"UNAUTHORIZED","浏览器控制请求未授权");
    if(url.pathname==="/sessions"&&request.method==="POST"){const input=await body(request);if(Object.keys(input).some(x=>x!=="id")||!validId(input.id))throw invalid();return json(response,await manager.create(input.id),201)}
-   const match=/^\/sessions\/([A-Za-z0-9_-]{32,128})(?:\/(screenshot|input|cookie))?$/.exec(url.pathname);if(!match)throw new WorkerError(404,"NOT_FOUND","接口不存在");
+   const match=/^\/sessions\/([A-Za-z0-9_-]{32,128})(?:\/(screenshot|input|cookie|login-state|qrcode|refresh-qr))?$/.exec(url.pathname);if(!match)throw new WorkerError(404,"NOT_FOUND","接口不存在");
    const [,id,operation]=match;
    if(!operation&&request.method==="GET")return json(response,manager.get(id));
    if(!operation&&request.method==="DELETE")return json(response,await manager.close(id));
    if(operation==="screenshot"&&request.method==="GET"){const bytes=await manager.screenshot(id);response.writeHead(200,{"Content-Type":"image/jpeg","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Content-Length":String(bytes.length)});return response.end(bytes)}
    if(operation==="input"&&request.method==="POST")return json(response,await manager.input(id,await body(request)));
    if(operation==="cookie"&&request.method==="GET")return json(response,await manager.cookie(id));
+   if(operation==="login-state"&&request.method==="GET")return json(response,await manager.loginState(id));
+   if(operation==="qrcode"&&request.method==="GET"){const bytes=await manager.qrcode(id);response.writeHead(200,{"Content-Type":"image/png","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Content-Length":String(bytes.length)});return response.end(bytes)}
+   if(operation==="refresh-qr"&&request.method==="POST"){const input=await body(request);if(Object.keys(input).length)throw invalid();return json(response,await manager.refreshQr(id))}
    throw new WorkerError(405,"METHOD_NOT_ALLOWED","不支持此请求方式");
   }catch(error){if(response.headersSent){response.destroy();return}const known=error instanceof WorkerError;if(known&&error.status===413){response.setHeader("Connection","close");response.once("finish",()=>request.destroy())}json(response,{error:known?error.message:"浏览器操作未完成，请稍后重试",code:known?error.code:"BROWSER_OPERATION_FAILED"},known?error.status:500)}
  });

@@ -9,13 +9,15 @@ import {appId} from "./validation";
 const IP_UPDATE_FAILURE_REASONS=new Set(["INVALID_INPUT","INVALID_COOKIE","NETWORK","REMOTE_HTTP","LOGIN_EXPIRED","UNEXPECTED_RESPONSE","RESPONSE_TOO_LARGE","REMOTE_REJECTED","REMOTE_MISMATCH"]);
 export class Engine{
  private busy=false;private timer:ReturnType<typeof setInterval>|null=null;private lastIpCheck=0;private lastLoginCheck=0;readonly bot:BotController;
+ private loginQr:{tick:()=>Promise<void>;stop:()=>Promise<void>}|null=null;
  constructor(readonly store:Store,private deps={checkLogin,detectPublicIPv4,saveTrustedIps,syncApps,sendWebhook}){
   this.bot=new BotController({getConfig:()=>{const s=store.settings();return {enabled:store.initialized&&s.botEnabled,botId:store.secret("botId"),botSecret:store.secret("botSecret"),allowedUsers:s.botAllowedUsers,notificationChatId:s.botNotificationChatId}},onCommand:async command=>command==="update"?(await this.run(true)).message:this.summary(),log:(level,event,message)=>store.log(level,event,message)});
  }
  assertIdle(){if(this.busy)throw new AppError(409,"JOB_RUNNING","后台任务正在执行，请稍后再修改配置")}
  summary(){const login=this.store.loginState();return "当前公网 IP："+(this.store.get("public-ip")||"未检测")+"；企微登录："+(login.valid?"正常":"需要检查")+"；启用应用："+this.store.apps().filter(x=>x.enabled).length}
  start(){if(this.timer)return;this.bot.start();this.timer=setInterval(()=>{void this.tick()},15000);this.timer.unref()}
- stop(){if(this.timer)clearInterval(this.timer);this.timer=null;this.bot.stop()}
+ setLoginQrController(controller:{tick:()=>Promise<void>;stop:()=>Promise<void>}){this.loginQr=controller}
+ stop(){if(this.timer)clearInterval(this.timer);this.timer=null;this.bot.stop();void this.loginQr?.stop().catch(()=>{})}
  private async exclusively<T>(fn:()=>Promise<T>){this.assertIdle();this.busy=true;try{return await fn()}finally{this.busy=false}}
  async notify(message:string){const s=this.store.settings();const prior=this.store.get("last-notice");const now=Date.now();if(prior){const x=JSON.parse(prior) as {message:string,at:number};if(x.message===message&&now-x.at<3600000)return}this.store.set("last-notice",JSON.stringify({message,at:now}));let fail=false;if(s.webhookEnabled){try{await this.deps.sendWebhook(this.store.secret("webhookUrl"),message)}catch{fail=true}}if(s.botEnabled){try{await this.bot.notify(message)}catch{fail=true}}if(fail)this.store.log("warn","notice.failed","通知发送失败，请检查通知配置和网络")}
  async loginCheck(){return this.exclusively(()=>this.checkStoredLogin())}
@@ -67,5 +69,5 @@ export class Engine{
   this.store.set("last-run",new Date().toISOString());const message="公网 IP："+ip+"，更新成功 "+successes+" 个应用，失败 "+failures+" 个。"+(failures?"失败应用："+failedApplications.join("，")+"。":"");await this.notify(message);
   if(failures)throw new AppError(502,"PARTIAL_UPDATE",message);return {message};
  })}
- async tick(){if(this.busy||!this.store.initialized)return;const s=this.store.settings(),now=Date.now();try{if(s.autoUpdate&&now-this.lastIpCheck>=s.checkIntervalMinutes*60000){this.lastIpCheck=now;await this.run()}else if(this.store.secret("cookie")&&now-this.lastLoginCheck>=s.loginCheckIntervalMinutes*60000){this.lastLoginCheck=now;await this.loginCheck()}}catch{this.store.log("warn","scheduler.failed","计划任务未完成，请检查企微登录、IP 检测和应用配置")}}
+ async tick(){if(!this.store.initialized)return;try{await this.loginQr?.tick()}catch{this.store.log("warn","notice.login_qr_failed","登录二维码任务未完成，请检查浏览器和通知配置")}if(this.busy)return;const s=this.store.settings(),now=Date.now();try{if(s.autoUpdate&&now-this.lastIpCheck>=s.checkIntervalMinutes*60000){this.lastIpCheck=now;await this.run()}else if(this.store.secret("cookie")&&now-this.lastLoginCheck>=s.loginCheckIntervalMinutes*60000){this.lastLoginCheck=now;await this.loginCheck()}}catch{this.store.log("warn","scheduler.failed","计划任务未完成，请检查企微登录、IP 检测和应用配置")}}
 }

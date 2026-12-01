@@ -3,6 +3,7 @@ import {WorkerError,invalid} from "./errors.mjs";
 import {createNetworkPolicy,allowedUrl,START_URL} from "./policy.mjs";
 import {typeRemoteText} from "./keyboard.mjs";
 import {chromiumLaunchOptions} from "./launch.mjs";
+import {inspectLoginPage,qrImageSafe,qrImagePng,validateQrPng} from "./login-state.mjs";
 export const WIDTH=1280,HEIGHT=800,SESSION_TTL=15*60_000,IDLE_TTL=90_000;
 const KEYS=new Set(["Tab","Shift+Tab","Enter","Backspace","Delete","Escape","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Control+A"]);
 export function validId(value){return typeof value==="string"&&/^[A-Za-z0-9_-]{32,128}$/.test(value)}
@@ -32,7 +33,7 @@ function cookieString(items){
  const value=[...chosen].map(([k,v])=>k+"="+v).join("; ");if(value.length>16384)throw new WorkerError(413,"COOKIE_TOO_LARGE","登录 Cookie 内容过大");return value;
 }
 export class BrowserManager{
- constructor({launch=options=>chromium.launch(options),now=Date.now,networkPolicy=createNetworkPolicy(),log=()=>{},environment=process.env}={}){this.launchOptions=chromiumLaunchOptions(environment);this.launch=launch;this.now=now;this.networkPolicy=networkPolicy;this.log=log;this.active=null;this.starting=false;this.closing=null;this.stopped=false;this.timer=setInterval(()=>void this.cleanup(),5000);this.timer.unref()}
+ constructor({launch=options=>chromium.launch(options),now=Date.now,networkPolicy=createNetworkPolicy(),log=()=>{},environment=process.env,loginInspector=inspectLoginPage,qrSafety=qrImageSafe}={}){this.launchOptions=chromiumLaunchOptions(environment);this.launch=launch;this.now=now;this.networkPolicy=networkPolicy;this.log=log;this.loginInspector=loginInspector;this.qrSafety=qrSafety;this.active=null;this.starting=false;this.closing=null;this.stopped=false;this.timer=setInterval(()=>void this.cleanup(),5000);this.timer.unref()}
  metadata(session){return{id:session.id,width:WIDTH,height:HEIGHT,expiresAt:session.expiresAt,status:"active"}}
  live(id,{touch=true}={}){
   const s=this.active;
@@ -43,7 +44,7 @@ export class BrowserManager{
  async create(id){
   if(!validId(id))throw invalid();if(this.stopped)throw new WorkerError(503,"WORKER_STOPPING","浏览器服务正在停止");
   await this.cleanup();if(this.active||this.starting)throw new WorkerError(409,"SESSION_BUSY","已有浏览器会话，请先结束或等待过期");this.starting=true;
-  const s={id,createdAt:this.now(),expiresAt:this.now()+SESSION_TTL,lastSeen:this.now(),creating:true,closing:false,browser:null,context:null,pages:[],page:null,queue:Promise.resolve(),pending:0,pointerDown:false,screenshotBusy:false,inputTimes:[]};this.active=s;
+  const s={id,createdAt:this.now(),expiresAt:this.now()+SESSION_TTL,lastSeen:this.now(),creating:true,closing:false,browser:null,context:null,pages:[],page:null,queue:Promise.resolve(),pending:0,pointerDown:false,screenshotBusy:false,inputTimes:[],qrObservedAt:null,qrFingerprint:null,qrCaptureBusy:false};this.active=s;
   try{
    s.browser=await this.launch({...this.launchOptions,args:[...this.launchOptions.args]});
    if(this.active!==s||s.closing){await s.browser.close().catch(()=>{});throw new WorkerError(404,"SESSION_NOT_FOUND","浏览器会话已取消")}
@@ -70,6 +71,38 @@ export class BrowserManager{
  }
  get(id){return this.metadata(this.live(id))}
  currentPage(s){const page=s.page;if(!page||page.isClosed())throw new WorkerError(409,"PAGE_CLOSED","登录页面已关闭，请重新打开会话");return page}
+ assertLoginPage(s,page){if(this.live(s.id,{touch:false})!==s)throw new WorkerError(404,"SESSION_NOT_FOUND","浏览器会话已取消");if(this.currentPage(s)!==page)throw new WorkerError(409,"PAGE_CHANGED","登录页面已切换，请重试")}
+ async inspectLogin(s,page){this.assertLoginPage(s,page);const inspection=await this.loginInspector(page);this.assertLoginPage(s,page);return inspection}
+ observeQr(s,inspection){
+  if(inspection.phase!=="qr")return{phase:inspection.phase,qrAgeMs:null,expired:false};
+  if(inspection.fingerprint&&(s.qrObservedAt===null||s.qrFingerprint!==inspection.fingerprint)){s.qrObservedAt=this.now();s.qrFingerprint=inspection.fingerprint}
+  return{phase:"qr",qrAgeMs:s.qrObservedAt===null?null:Math.max(0,Math.floor(this.now()-s.qrObservedAt)),expired:inspection.expired===true};
+ }
+ async loginState(id){const s=this.live(id),page=this.currentPage(s);return this.observeQr(s,await this.inspectLogin(s,page))}
+ async qrcode(id){
+  const s=this.live(id);if(s.qrCaptureBusy)throw new WorkerError(429,"QR_CAPTURE_BUSY","二维码图像仍在处理");s.qrCaptureBusy=true;
+  try{
+   const page=this.currentPage(s),before=await this.inspectLogin(s,page);this.observeQr(s,before);
+   if(before.phase!=="qr"||before.expired||!before.image||!await this.qrSafety(before,page,WIDTH,HEIGHT))throw new WorkerError(409,"QR_NOT_AVAILABLE","当前不是可安全分享的未扫码登录二维码");
+   this.assertLoginPage(s,page);const bytes=await qrImagePng(before);this.assertLoginPage(s,page);
+   const after=await this.inspectLogin(s,page);
+   if(after.phase!=="qr"||after.expired||after.fingerprint!==before.fingerprint||!await this.qrSafety(after,page,WIDTH,HEIGHT))throw new WorkerError(409,"QR_CHANGED","登录阶段或二维码已变化，请重试");
+   this.assertLoginPage(s,page);return validateQrPng(bytes);
+  }finally{s.qrCaptureBusy=false}
+ }
+ async refreshQr(id){
+  const s=this.live(id);if(s.pending>=16)throw new WorkerError(429,"INPUT_BUSY","操作过于频繁，请稍后重试");s.pending++;
+  const operation=s.queue.then(async()=>{
+   const page=this.currentPage(s),inspection=await this.inspectLogin(s,page);
+   if(inspection.phase!=="qr"||!inspection.frame)throw new WorkerError(409,"QR_REFRESH_FORBIDDEN","当前登录阶段不允许刷新二维码");
+   if(!inspection.expired&&!await this.qrSafety(inspection,page,WIDTH,HEIGHT))throw new WorkerError(409,"QR_REFRESH_FORBIDDEN","当前登录阶段不允许刷新二维码");
+   this.assertLoginPage(s,page);if(s.pointerDown){await page.mouse.up();s.pointerDown=false}
+   try{await inspection.frame.goto(inspection.frame.url(),{waitUntil:"domcontentloaded",timeout:20000})}catch{this.assertLoginPage(s,page);throw new WorkerError(502,"QR_REFRESH_FAILED","官方登录二维码暂时无法刷新")}
+   this.assertLoginPage(s,page);s.qrObservedAt=null;s.qrFingerprint=null;
+   return this.observeQr(s,await this.inspectLogin(s,page));
+  });
+  s.queue=operation.catch(()=>{});try{return await operation}finally{s.pending--}
+ }
  async screenshot(id){
   const s=this.live(id);if(s.screenshotBusy)throw new WorkerError(429,"SCREENSHOT_BUSY","截图仍在处理");s.screenshotBusy=true;
   try{const bytes=await this.currentPage(s).screenshot({type:"jpeg",quality:70,fullPage:false,timeout:7000,animations:"disabled",caret:"initial"});this.live(id,{touch:false});if(bytes.length>2*1024*1024)throw new WorkerError(413,"SCREENSHOT_TOO_LARGE","浏览器画面过大");return bytes}

@@ -48,14 +48,14 @@ function fixture(t:TestContext,check:((cookie:string)=>Promise<{valid:boolean}>)
 
 test("browser login is disabled unless a worker is configured",async t=>{
  const f=fixture(t);const disabled=new BrowserLoginManager(f.store,f.engine,{worker:null,now:f.now,cleanupIntervalMs:0});
- assert.deepEqual(await disabled.status(f.owner),{available:false,active:null});
+ assert.deepEqual(await disabled.status(f.owner),{available:false,active:null,notificationPending:false});
  await assert.rejects(disabled.create(f.owner),rejected("BROWSER_UNAVAILABLE"));await disabled.dispose();
 });
 test("one global browser is reserved, same-owner requests reuse it and another owner gets no ID",async t=>{
  const f=fixture(t);const one=await f.manager.create(f.owner);const again=await f.manager.create(f.owner);
  assert.equal(one.id,again.id);assert.equal(f.worker.created.length,1);
  await assert.rejects(f.manager.create(f.otherOwner),rejected("BROWSER_IN_USE"));
- assert.deepEqual(await f.manager.status(f.otherOwner),{available:true,active:null});
+ assert.deepEqual(await f.manager.status(f.otherOwner),{available:true,active:null,notificationPending:false});
  assert.equal(JSON.stringify(one).includes(f.owner),false);assert.equal(JSON.stringify(one).includes("generation"),false);
 });
 test("parallel creates reserve the browser before awaiting the worker",async t=>{

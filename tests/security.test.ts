@@ -11,6 +11,8 @@ import { SESSION_TTL, Store } from "../src/lib/store";
 import { defaultSettings } from "../src/lib/types";
 import { appId, parsedSettings, verifyContent, verifyName } from "../src/lib/validation";
 import { Engine } from "../src/lib/engine";
+import {BrowserLoginManager} from "../src/lib/browser-login";
+import {LoginQrNotifications} from "../src/lib/login-qr-notifications";
 import { DELETE as deleteRoute, GET as getRoute, POST as postRoute, PUT as putRoute } from "../src/app/api/[...path]/route";
 
 const password = "test-password-with-entropy-2026";
@@ -263,6 +265,10 @@ test("verification file validation blocks path traversal and arbitrary served co
 });
 
 test("settings ignore unknown properties and cannot enable dangerous defaults", () => {
+  assert.equal(defaultSettings.qrNotificationEnabled,false);
+  assert.throws(() => parsedSettings({qrNotificationEnabled:true},defaultSettings));
+  assert.throws(() => parsedSettings({qrNotificationEnabled:"true",webhookEnabled:true},defaultSettings));
+  assert.equal(parsedSettings({qrNotificationEnabled:true,webhookEnabled:true},defaultSettings).settings.qrNotificationEnabled,true);
   assert.throws(() => parsedSettings({ autoUpdate: true }, defaultSettings));
   assert.throws(() => parsedSettings({ botEnabled: true }, defaultSettings));
   assert.throws(() => parsedSettings({ webhookUrl: "http://127.0.0.1/private" }, defaultSettings));
@@ -276,13 +282,14 @@ test("settings ignore unknown properties and cannot enable dangerous defaults", 
   assert.deepEqual(result.secrets, {});
 });
 
-type RuntimeHolder = { weworkRuntime?: { store: Store; engine: Engine } };
+type RuntimeHolder = { weworkRuntime?: { store: Store; engine: Engine; loginQr:LoginQrNotifications } };
 function routeFixture(deps?: ConstructorParameters<typeof Engine>[1]) {
   const f = fixture();
   const holder = globalThis as unknown as RuntimeHolder;
   const prior = holder.weworkRuntime;
   const engine = new Engine(f.store, deps);
-  holder.weworkRuntime = { store: f.store, engine };
+  const loginQr=new LoginQrNotifications(f.store,engine,new BrowserLoginManager(f.store,engine,{worker:null,cleanupIntervalMs:0}));
+  holder.weworkRuntime = { store: f.store, engine, loginQr };
   const token = f.store.createSession();
   const csrf = csrfFor(f.store.key, token);
   return { ...f, engine, token, csrf, close: () => { engine.stop(); holder.weworkRuntime = prior; f.close(); } };
@@ -297,6 +304,18 @@ function routeRequest(path: string, method = "GET", token?: string, csrf?: strin
   const handler = method === "GET" ? getRoute : method === "DELETE" ? deleteRoute : method === "PUT" ? putRoute : postRoute;
   return handler(req, context);
 }
+
+test("notification QR metadata and resend retain authentication, CSRF and fixed-destination boundaries",async()=>{
+ const f=routeFixture();try{
+  assert.equal((await routeRequest("state")).status,401);
+  assert.equal((await routeRequest("notifications/login-qr/resend","POST")).status,401);
+  assert.equal((await routeRequest("notifications/login-qr/resend","POST",f.token,undefined,{})).status,403);
+  const state=await routeRequest("state","GET",f.token);assert.equal(state.status,200);
+  const data=await state.json();assert.equal(data.notificationLogin.enabled,false);assert.equal(data.notificationLogin.active,false);
+  assert.ok(!JSON.stringify(data).includes("cookie"));assert.ok(!JSON.stringify(data).includes("webhookUrl"));
+  const disabled=await routeRequest("notifications/login-qr/resend","POST",f.token,f.csrf,{});assert.equal(disabled.status,409);assert.equal((await disabled.json()).code,"QR_NOTIFICATION_DISABLED");
+ }finally{f.close()}
+});
 
 test("manual update returns a sanitized IP-consensus diagnostic through the authenticated route", async () => {
   let logins = 0, writes = 0, notices = 0;

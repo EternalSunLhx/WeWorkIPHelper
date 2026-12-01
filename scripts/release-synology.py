@@ -143,6 +143,8 @@ def build_release(version: str, destination: Path, source_sha: str) -> dict[str,
 - `{names['config_archive']}`：日期标签一致的 Compose、README、可选沙箱配置资料和许可说明。
 - `SHA256SUMS`：前两个文件的 SHA-256 校验值。
 
+登录二维码更新：可在“任务与通知”单独启用登录失效时的群机器人 Webhook 二维码推送（默认关闭）。未扫码时约 4 分钟重新获取并推送，不延长企业微信原二维码有效期；手机确认和短信阶段保留原登录上下文，可在管理页继续。每轮最长等待 15 分钟，登录验证成功后停止；旧群消息不会自动替换，以最新二维码为准。
+
 下载后先执行 `sha256sum -c SHA256SUMS`，再通过群晖导入镜像，或执行：
 
 ```sh
@@ -156,7 +158,7 @@ docker load -i {names['image_archive']}
 
 已有部署：导入两张新镜像，替换 Compose 中对应日期标签，在浏览器服务 `environment` 加入上述设置，并删除 `security_opt` 下的 `seccomp=...` 那一行；保留原数据路径及密钥，再重新创建容器。
 
-构建已运行现有单元测试、断网主镜像验证，以及兼容模式和沙箱模式的断网 Chromium 键盘回归。群晖实机新版本运行仍需部署后验证；不包含用户数据、Cookie 或密钥。
+构建已运行现有单元测试、断网主镜像验证，以及兼容模式和沙箱模式的断网 Chromium 键盘与二维码回归。群晖实机和实际群机器人推送仍需部署后验证；不包含用户数据、Cookie、二维码或密钥。
 """
     (destination / "release-notes.md").write_text(notes, encoding="utf-8", newline="\n")
     return names

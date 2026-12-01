@@ -18,7 +18,7 @@ async function dispatch(request:NextRequest,context:{params:Promise<{path:string
  const {path}=await context.params;const p=path.join("/"),method=request.method;
  if(p==="health"&&method==="GET")return json({ok:true});
  requireHost(request);
- const {store,engine}=getRuntime();
+ const {store,engine,loginQr}=getRuntime();
  if(p==="bootstrap"&&method==="GET")return json({initialized:store.initialized});
  if((p==="setup"||p==="login")&&method==="POST"){
   requireOrigin(request);const input=await body(request);
@@ -46,6 +46,8 @@ async function dispatch(request:NextRequest,context:{params:Promise<{path:string
   throw new AppError(404,"NOT_FOUND","接口不存在");
  }
  if(p==="status"&&method==="GET")return json({authenticated:true,csrfToken:auth.csrfToken,publicIp:store.get("public-ip"),login:store.loginState(),lastRunAt:store.get("last-run"),version:"1.0.0"});
+ if(p==="state"&&method==="GET")return json({notificationLogin:loginQr.status()});
+ if(p==="notifications/login-qr/resend"&&method==="POST"){ensureLive();const state=await loginQr.resend();ensureLive();return json({notificationLogin:state})}
  if(p==="logout"&&method==="POST"){store.revoke(auth.token);store.log("info","auth.logout","管理员已退出，当前会话已撤销");return clearSession(json({ok:true}))}
  if(p==="password"&&method==="POST"){const input=await authenticatedBody();await changePassword(store,input.currentPassword,input.newPassword,()=>{ensureLive();engine.assertIdle()});return clearSession(json({ok:true}))}
  if(p==="apps"&&method==="GET")return json({apps:store.apps()});

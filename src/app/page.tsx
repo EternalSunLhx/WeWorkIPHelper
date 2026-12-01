@@ -7,7 +7,8 @@ import { BrowserLoginPanel } from "@/components/browser-login-panel";
 type Tab = "overview" | "apps" | "settings" | "logs" | "verification";
 type Status = { authenticated: true; csrfToken: string; publicIp: string | null; login: { configured: boolean; valid: boolean | null; checkedAt: string | null }; lastRunAt: string | null; version: string };
 type AppEntry = { id: string; name: string; enabled: boolean; trustedIps: string[]; updatedAt: string | null };
-type Settings = { autoUpdate: boolean; allowManagedIpReplace: boolean; checkIntervalMinutes: number; loginCheckIntervalMinutes: number; pinnedIps: string[]; webhookEnabled: boolean; webhookConfigured: boolean; botEnabled: boolean; botConfigured: boolean; botAllowedUsers: string[]; botNotificationChatId: string };
+type Settings = { autoUpdate: boolean; allowManagedIpReplace: boolean; checkIntervalMinutes: number; loginCheckIntervalMinutes: number; pinnedIps: string[]; webhookEnabled: boolean; webhookConfigured: boolean; qrNotificationEnabled: boolean; botEnabled: boolean; botConfigured: boolean; botAllowedUsers: string[]; botNotificationChatId: string };
+type NotificationLogin = { enabled: boolean; active: boolean; phase: "idle" | "waiting" | "verification" | "completed" | "stopped" | "unavailable"; expiresAt: number | null; lastSentAt: number | null; message: string };
 type Log = { id: number; at: string; level: "info" | "warn" | "error"; event: string; message: string };
 type VerifyFile = { name: string; content: string };
 type DeleteTarget = { kind: "app" | "file" | "credentials"; id: string; name: string };
@@ -41,7 +42,7 @@ const paths: Record<string, ReactNode> = {
 function Icon({ name, className = "" }: { name: string; className?: string }) {
   return <svg className={`icon ${className}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] ?? paths.info}</svg>;
 }
-function date(value: string | null | undefined) { if (!value) return "暂无记录"; const parsed = new Date(value); return Number.isNaN(parsed.getTime()) ? "暂无记录" : parsed.toLocaleString("zh-CN", { hour12: false }); }
+function date(value: string | number | null | undefined) { if (value === null || value === undefined || value === "") return "暂无记录"; const parsed = new Date(value); return Number.isNaN(parsed.getTime()) ? "暂无记录" : parsed.toLocaleString("zh-CN", { hour12: false }); }
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   const generatedId = useId();
   const control = isValidElement<{ id?: string; "aria-describedby"?: string }>(children) ? children : null;
@@ -50,7 +51,7 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   const description = [control?.props["aria-describedby"], hint ? hintId : undefined].filter(Boolean).join(" ") || undefined;
   return <div className="field"><label className="field-label" htmlFor={id}>{label}</label>{control ? cloneElement(control, { id, "aria-describedby": description }) : children}{hint && <small id={hintId}>{hint}</small>}</div>;
 }
-function Toggle({ checked, onChange, title, hint }: { checked: boolean; onChange: (value: boolean) => void; title: string; hint?: string }) { return <label className="toggle-field"><span><strong>{title}</strong>{hint && <small>{hint}</small>}</span><input className="toggle" type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /></label>; }
+function Toggle({ checked, onChange, title, hint, disabled = false }: { checked: boolean; onChange: (value: boolean) => void; title: string; hint?: string; disabled?: boolean }) { return <label className="toggle-field"><span><strong>{title}</strong>{hint && <small>{hint}</small>}</span><input className="toggle" type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} /></label>; }
 function Empty({ title, text, icon = "apps" }: { title: string; text: string; icon?: string }) { return <div className="empty"><span className="empty-icon"><Icon name={icon} /></span><strong>{title}</strong><p>{text}</p></div>; }
 
 export default function Home() {
@@ -61,6 +62,8 @@ export default function Home() {
   const [status, setStatus] = useState<Status | null>(null);
   const [apps, setApps] = useState<AppEntry[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [notificationLogin, setNotificationLogin] = useState<NotificationLogin | null>(null);
+  const [notificationError, setNotificationError] = useState("");
   const [logs, setLogs] = useState<Log[]>([]);
   const [files, setFiles] = useState<VerifyFile[]>([]);
   const [error, setError] = useState("");
@@ -85,12 +88,16 @@ export default function Home() {
   const csrf = useRef("");
   const epoch = useRef(0);
   const pendingAction = useRef(false);
+  const notificationReadBusy = useRef(false);
+  const notificationSequence = useRef(0);
   const loginSectionRef = useRef<HTMLElement>(null);
   const modalOpen = !!(deleteTarget || editApp || showAppForm || passwordDialog);
 
   const clearAuth = useCallback(() => {
     epoch.current += 1; csrf.current = "";
     setAuthenticated(false); setStatus(null); setApps([]); setLogs([]); setSettings(null); setFiles([]);
+    setNotificationLogin(null); setNotificationError("");
+    notificationReadBusy.current = false; notificationSequence.current += 1;
     setPassword(""); setSetupToken(""); setWebhook(""); setBotId(""); setBotSecret("");
     setPasswordDialog(false); setCurrentPassword(""); setNewPassword(""); setDeleteTarget(null); setEditApp(null); setShowAppForm(false);
   }, []);
@@ -112,19 +119,37 @@ export default function Home() {
     return payload as T;
   }, [clearAuth]);
 
+  const refreshNotification = useCallback(async () => {
+    if (notificationReadBusy.current) return;
+    notificationReadBusy.current = true;
+    const current = epoch.current;
+    const sequence = ++notificationSequence.current;
+    try {
+      const result = await api<{ notificationLogin: NotificationLogin }>("/state");
+      if (epoch.current !== current || notificationSequence.current !== sequence) return;
+      setNotificationLogin(result.notificationLogin); setNotificationError("");
+    } catch {
+      if (epoch.current === current && notificationSequence.current === sequence) setNotificationError("暂时无法读取群二维码登录状态，请稍后重试。");
+    } finally {
+      if (notificationSequence.current === sequence) notificationReadBusy.current = false;
+    }
+  }, [api]);
+
   const refresh = useCallback(async (full = true) => {
     const current = epoch.current;
     const next = await api<Status>("/status");
     if (epoch.current !== current) return;
     csrf.current = next.csrfToken; setStatus(next); setAuthenticated(true);
-    if (!full) return;
+    const notificationRefresh = refreshNotification();
+    if (!full) { await notificationRefresh; return; }
     const [appResult, settingResult, logResult, fileResult] = await Promise.all([
       api<{ apps: AppEntry[] }>("/apps"), api<Settings>("/settings"), api<{ logs: Log[] }>("/logs"), api<{ files: VerifyFile[] }>("/verification"),
     ]);
     if (epoch.current !== current) return;
     setApps(appResult.apps); setSettings(settingResult); setLogs(logResult.logs); setFiles(fileResult.files);
     setPinnedText(settingResult.pinnedIps.join("\n")); setAllowedUsersText(settingResult.botAllowedUsers.join("\n"));
-  }, [api]);
+    await notificationRefresh;
+  }, [api, refreshNotification]);
 
   useEffect(() => {
     let mounted = true;
@@ -145,6 +170,16 @@ export default function Home() {
     const timer = setInterval(() => { if (!pendingAction.current) void refresh(false).catch(() => {}); }, 30000);
     return () => clearInterval(timer);
   }, [authenticated, refresh]);
+
+  useEffect(() => {
+    if (!authenticated || !notificationLogin?.active) return;
+    const timer = setInterval(() => { void refreshNotification(); }, 5000);
+    return () => clearInterval(timer);
+  }, [authenticated, notificationLogin?.active, refreshNotification]);
+
+  useEffect(() => {
+    if (authenticated && notificationLogin?.phase === "completed") void refresh(false).catch(() => {});
+  }, [authenticated, notificationLogin?.phase, refresh]);
 
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(""), 7000); return () => clearTimeout(timer); }, [notice]);
   useEffect(() => {
@@ -206,6 +241,21 @@ export default function Home() {
     await action("delete", async () => { await api(path, "DELETE"); setDeleteTarget(null); }, target.kind === "credentials" ? "企微登录凭据已清除。" : "已删除。");
   }
 
+  async function resendLoginQr() {
+    if (!notificationLogin?.enabled || notificationLogin.active || notificationLogin.phase === "verification" || !status?.login.configured || status.login.valid !== false) return;
+    const current = epoch.current;
+    await action("resend-login-qr", async () => {
+      try {
+        const result = await api<{ notificationLogin: NotificationLogin }>("/notifications/login-qr/resend", "POST", {});
+        if (epoch.current !== current) return;
+        notificationSequence.current += 1; notificationReadBusy.current = false;
+        setNotificationLogin(result.notificationLogin); setNotificationError("");
+      } catch {
+        if (epoch.current === current) throw new Error("无法推送登录二维码，请检查 Webhook 和浏览器服务后重试。");
+      }
+    }, undefined, false);
+  }
+
   function focusOverviewLogin() {
     const section = loginSectionRef.current;
     section?.scrollIntoView({ block: "start" });
@@ -247,7 +297,9 @@ export default function Home() {
             <article className="stat-card"><span className="stat-icon violet"><Icon name="apps" /></span><span className="stat-label">已启用应用</span><strong>{enabledApps}<em> / {apps.length}</em></strong><small>仅更新启用应用的可信 IP</small></article>
           </section>
           <section ref={loginSectionRef} id="wecom-login" tabIndex={-1} aria-label="企业微信登录">
-            <BrowserLoginPanel api={api} onImported={() => refresh()} />
+            <BrowserLoginPanel api={api} onImported={() => refresh()} notificationPending={notificationLogin?.active} />
+            {notificationLogin?.enabled && <div className={`banner ${notificationLogin.phase === "unavailable" || notificationError ? "error" : "info"}`} role="status"><Icon name="info" /><span>{notificationError || notificationLogin.message || "已启用登录失效二维码通知。"}{notificationLogin.lastSentAt !== null && <><br /><small>上次推送：{date(notificationLogin.lastSentAt)}</small></>}{notificationLogin.active && notificationLogin.expiresAt !== null && <><br /><small>本轮等待截止：{date(notificationLogin.expiresAt)}</small></>}<br /><button className="text-button blue-text" disabled={!!busy || notificationLogin.active || notificationLogin.phase === "verification" || !status?.login.configured || status.login.valid !== false} onClick={() => void resendLoginQr()}>{busy === "resend-login-qr" ? "正在推送…" : "重新推送登录二维码"}</button></span></div>}
+            {notificationError && settings?.qrNotificationEnabled && !notificationLogin?.enabled && <div className="banner error" role="alert"><Icon name="info" /><span>{notificationError}</span></div>}
           </section>
           {!settings?.allowManagedIpReplace && <div className="banner info"><Icon name="info" /><span>更新前，请在“任务与通知”中填写要保留的固定出口 IP，并确认由助手维护完整白名单。</span><button className="text-button blue-text" onClick={() => setTab("settings")}>前往设置<Icon name="arrow" /></button></div>}<section className="panel task-panel"><div className="panel-heading"><div><h2>可信 IP 更新</h2><p>IP 发生变化时，将最新地址同步到已启用的企微应用。</p></div><span className={`badge ${settings?.autoUpdate ? "positive" : "neutral"}`}><span className="status-dot" />{settings?.autoUpdate ? "自动检查已开启" : "自动检查已关闭"}</span></div><div className="task-details"><div><span>IP 检查间隔</span><strong>{settings?.checkIntervalMinutes ?? "—"} 分钟</strong></div><div><span>登录检查间隔</span><strong>{settings?.loginCheckIntervalMinutes ?? "—"} 分钟</strong></div><div><span>上次更新任务</span><strong>{date(status?.lastRunAt)}</strong></div></div><div className="panel-footer"><span><Icon name="info" />手动检查会重新检测 IP，并更新需要变更的应用。</span><button className="button primary" disabled={!!busy || !settings?.allowManagedIpReplace} onClick={() => void action("run", async () => { const result = await api<{ message?: string }>("/run", "POST", {}); if (result.message) setNotice(result.message); })}><Icon name="refresh" className={busy === "run" ? "spinning" : ""} />{busy === "run" ? "正在检查…" : "立即检查并更新"}</button></div></section>
           <div className="overview-columns"><section className="panel"><div className="panel-heading"><h2>开始使用</h2><span className="muted">三步完成配置</span></div><div className="steps">{[{ n: 1, title: "登录企业微信", text: "在上方完整浏览器窗口中扫码并完成验证", done: status?.login.valid === true, target: "overview" as Tab }, { n: 2, title: "添加需要维护的应用", text: "手动填写，或从企微后台同步应用列表", done: enabledApps > 0, target: "apps" as Tab }, { n: 3, title: "开启定时检查", text: "配置检查间隔与通知方式", done: settings?.autoUpdate, target: "settings" as Tab }].map((step) => <button className="step" key={step.n} aria-controls={step.target === "overview" ? "wecom-login" : undefined} onClick={() => step.target === "overview" ? focusOverviewLogin() : setTab(step.target)}><span className={`step-num ${step.done ? "done" : ""}`}>{step.done ? <Icon name="check" /> : step.n}</span><span><strong>{step.title}</strong><small>{step.text}</small></span><Icon name="arrow" /></button>)}</div></section><section className="panel"><div className="panel-heading"><h2>最近事件</h2><button className="text-button blue-text" onClick={() => setTab("logs")}>查看全部<Icon name="arrow" /></button></div>{logs.length ? <div className="event-list">{logs.slice(0, 4).map((log) => <div className="event" key={log.id}><span className={`event-dot ${log.level}`} /><div><p>{log.message}</p><small>{date(log.at)}</small></div></div>)}</div> : <Empty title="还没有运行记录" text="完成配置后，任务结果会显示在这里。" icon="clock" />}</section></div>
@@ -255,7 +307,7 @@ export default function Home() {
 
         {tab === "apps" && <section className="panel"><div className="panel-heading"><div><h2>企微应用 <span className="count">{apps.length}</span></h2><p>这里填写的是管理后台应用 ID，不是 AgentID。</p></div><div className="button-row"><button className="button secondary" disabled={!!busy || !status?.login.configured} onClick={() => void action("sync", async () => { await api("/apps/sync", "POST"); }, "应用列表已同步。新应用默认不启用，请核对后开启。")}><Icon name="refresh" />从企微同步</button><button className="button primary" disabled={!!busy} onClick={() => { setNewApp({ id: "", name: "" }); setShowAppForm(true); }}><Icon name="plus" />添加应用</button></div></div>{apps.length ? <div className="table-scroll"><table><thead><tr><th>应用</th><th>可信 IP</th><th>最近更新</th><th>启用</th><th className="align-right">操作</th></tr></thead><tbody>{apps.map((app) => <tr key={app.id}><td><div className="app-cell"><span className="app-avatar"><Icon name="apps" /></span><span><strong>{app.name || "未命名应用"}</strong><small className="mono">{app.id}</small></span></div></td><td>{app.trustedIps.length ? <div className="ip-tags">{app.trustedIps.map((ip) => <span className="ip-tag mono" key={ip}>{ip}</span>)}</div> : <span className="muted">尚未更新</span>}</td><td className="nowrap muted">{date(app.updatedAt)}</td><td><input aria-label={`启用 ${app.name || app.id}`} type="checkbox" className="toggle" checked={app.enabled} disabled={!!busy} onChange={(event) => void action("toggle-app", async () => { await api(`/apps/${encodeURIComponent(app.id)}`, "PATCH", { name: app.name, enabled: event.target.checked }); })} /></td><td><div className="button-row justify-end"><button className="text-button blue-text" disabled={!!busy} onClick={() => setEditApp({ ...app })}>编辑</button><button className="icon-button danger-text" disabled={!!busy} aria-label={`删除应用 ${app.name || app.id}`} onClick={() => setDeleteTarget({ kind: "app", id: app.id, name: app.name || app.id })}><Icon name="trash" /></button></div></td></tr>)}</tbody></table></div> : <Empty title="还没有添加应用" text="先登录企业微信，再同步应用列表；也可以手动填写应用 ID。" />}</section>}
 
-        {tab === "settings" && settings && <form className="settings-form" onSubmit={submitSettings}><section className="panel"><div className="panel-heading"><div><h2>自动检查</h2><p>定时检测公网 IP；地址变化时更新已启用应用。</p></div><Icon name="clock" /></div><div className="panel-body"><Toggle checked={settings.autoUpdate} onChange={(value) => setSettings({ ...settings, autoUpdate: value })} title="开启自动检查" hint="关闭后仍可在运行概览中手动执行。" /><div className="form-grid"><Field label="公网 IP 检查间隔（分钟）"><input type="number" min={1} max={1440} required value={settings.checkIntervalMinutes} onChange={(e) => setSettings({ ...settings, checkIntervalMinutes: Number(e.target.value) })} /></Field><Field label="登录检查间隔（分钟）"><input type="number" min={1} max={1440} required value={settings.loginCheckIntervalMinutes} onChange={(e) => setSettings({ ...settings, loginCheckIntervalMinutes: Number(e.target.value) })} /></Field></div><Field label="额外保留的可信 IPv4" hint="每行一个。助手在写入当前公网 IP 时，也会保留这里明确配置的固定出口地址。"><textarea rows={3} value={pinnedText} onChange={(e) => setPinnedText(e.target.value)} placeholder="如需保留其他固定出口，在这里填写" spellCheck={false} maxLength={4096} /></Field><Toggle checked={settings.allowManagedIpReplace} onChange={(value) => setSettings({ ...settings, allowManagedIpReplace: value })} title="确认由助手维护完整可信 IP 列表" hint="本工具会替换所选应用的完整可信 IP 列表，请先把其他固定出口填入“额外保留的可信 IPv4”。保存确认后，才允许手动或自动更新。" /><div className="inline-note"><Icon name="info" /><span>机器人指令不是必需功能。如仅需接收通知，可以只配置 Webhook。</span></div></div></section><section className="panel"><div className="panel-heading"><div><h2>群机器人 Webhook 通知</h2><p>接收 IP 更新与登录异常通知。</p></div><span className={`badge ${settings.webhookConfigured ? "positive" : "neutral"}`}>{settings.webhookConfigured ? "已配置凭据" : "未配置凭据"}</span></div><div className="panel-body"><Toggle checked={settings.webhookEnabled} onChange={(value) => setSettings({ ...settings, webhookEnabled: value })} title="开启 Webhook 通知" hint="只发送状态信息，不发送 Cookie、密码或登录二维码。" /><Field label="Webhook 地址" hint={settings.webhookConfigured ? "已保存的地址不回显。留空保持原值，填写新值可替换。" : "填写企业微信群机器人的 HTTPS Webhook 地址。"}><SecretInput visibilityLabel="Webhook 地址" autoComplete="off" value={webhook} onChange={(e) => setWebhook(e.target.value)} placeholder={settings.webhookConfigured ? "已保存，留空不修改" : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"} maxLength={2048} /></Field></div></section><section className="panel"><div className="panel-heading"><div><h2>企微机器人指令（可选）</h2><p>仅允许指定成员执行查询和更新指令。</p></div><span className={`badge ${settings.botConfigured ? "positive" : "neutral"}`}>{settings.botConfigured ? "已配置凭据" : "未配置凭据"}</span></div><div className="panel-body"><Toggle checked={settings.botEnabled} onChange={(value) => setSettings({ ...settings, botEnabled: value })} title="开启机器人指令" hint="必须填写成员白名单与固定通知会话，未配置则不启用。" /><div className="form-grid"><Field label="Bot ID" hint="留空保持已保存值。"><SecretInput visibilityLabel="Bot ID" autoComplete="off" value={botId} onChange={(e) => setBotId(e.target.value)} maxLength={256} /></Field><Field label="Bot Secret" hint="只写入，不回显。留空保持已保存值。"><SecretInput visibilityLabel="Bot Secret" autoComplete="off" value={botSecret} onChange={(e) => setBotSecret(e.target.value)} maxLength={1024} /></Field></div><Field label="允许执行指令的成员 UserID" hint="每行一个 UserID。名单为空时，不允许任何人执行指令。"><textarea rows={3} value={allowedUsersText} onChange={(e) => setAllowedUsersText(e.target.value)} maxLength={8192} spellCheck={false} /></Field><Field label="固定通知会话 ID" hint="通知目标只由管理员在此配置，不会随收到的消息变化。"><input value={settings.botNotificationChatId} onChange={(e) => setSettings({ ...settings, botNotificationChatId: e.target.value })} maxLength={256} /></Field></div></section><div className="save-bar"><span><Icon name="shield" />敏感凭据只写入服务端，不回显。</span><button className="button primary" type="submit" disabled={!!busy}>{busy === "settings" ? "正在保存…" : "保存设置"}</button></div></form>}
+        {tab === "settings" && settings && <form className="settings-form" onSubmit={submitSettings}><section className="panel"><div className="panel-heading"><div><h2>自动检查</h2><p>定时检测公网 IP；地址变化时更新已启用应用。</p></div><Icon name="clock" /></div><div className="panel-body"><Toggle checked={settings.autoUpdate} onChange={(value) => setSettings({ ...settings, autoUpdate: value })} title="开启自动检查" hint="关闭后仍可在运行概览中手动执行。" /><div className="form-grid"><Field label="公网 IP 检查间隔（分钟）"><input type="number" min={1} max={1440} required value={settings.checkIntervalMinutes} onChange={(e) => setSettings({ ...settings, checkIntervalMinutes: Number(e.target.value) })} /></Field><Field label="登录检查间隔（分钟）"><input type="number" min={1} max={1440} required value={settings.loginCheckIntervalMinutes} onChange={(e) => setSettings({ ...settings, loginCheckIntervalMinutes: Number(e.target.value) })} /></Field></div><Field label="额外保留的可信 IPv4" hint="每行一个。助手在写入当前公网 IP 时，也会保留这里明确配置的固定出口地址。"><textarea rows={3} value={pinnedText} onChange={(e) => setPinnedText(e.target.value)} placeholder="如需保留其他固定出口，在这里填写" spellCheck={false} maxLength={4096} /></Field><Toggle checked={settings.allowManagedIpReplace} onChange={(value) => setSettings({ ...settings, allowManagedIpReplace: value })} title="确认由助手维护完整可信 IP 列表" hint="本工具会替换所选应用的完整可信 IP 列表，请先把其他固定出口填入“额外保留的可信 IPv4”。保存确认后，才允许手动或自动更新。" /><div className="inline-note"><Icon name="info" /><span>机器人指令不是必需功能。如仅需接收通知，可以只配置 Webhook。</span></div></div></section><section className="panel"><div className="panel-heading"><div><h2>群机器人 Webhook 通知</h2><p>接收 IP 更新与登录异常通知。</p></div><span className={`badge ${settings.webhookConfigured ? "positive" : "neutral"}`}>{settings.webhookConfigured ? "已配置凭据" : "未配置凭据"}</span></div><div className="panel-body"><Toggle checked={settings.webhookEnabled} onChange={(value) => setSettings({ ...settings, webhookEnabled: value, qrNotificationEnabled: value && settings.qrNotificationEnabled })} title="开启 Webhook 通知" hint="发送状态信息；登录二维码需单独开启，不发送 Cookie 或密码。" /><Toggle checked={settings.qrNotificationEnabled ?? false} disabled={!settings.webhookEnabled} onChange={(value) => setSettings({ ...settings, qrNotificationEnabled: value })} title="登录失效时推送登录二维码" hint="发送到此 Webhook 绑定的群；未扫码时约 4 分钟换码，本轮最多 15 分钟。扫码后继续手机确认或短信验证。" /><Field label="Webhook 地址" hint={settings.webhookConfigured ? "已保存的地址不回显。留空保持原值，填写新值可替换。" : "填写企业微信群机器人的 HTTPS Webhook 地址。"}><SecretInput visibilityLabel="Webhook 地址" autoComplete="off" value={webhook} onChange={(e) => setWebhook(e.target.value)} placeholder={settings.webhookConfigured ? "已保存，留空不修改" : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"} maxLength={2048} /></Field></div></section><section className="panel"><div className="panel-heading"><div><h2>企微机器人指令（可选）</h2><p>仅允许指定成员执行查询和更新指令。</p></div><span className={`badge ${settings.botConfigured ? "positive" : "neutral"}`}>{settings.botConfigured ? "已配置凭据" : "未配置凭据"}</span></div><div className="panel-body"><Toggle checked={settings.botEnabled} onChange={(value) => setSettings({ ...settings, botEnabled: value })} title="开启机器人指令" hint="必须填写成员白名单与固定通知会话，未配置则不启用。" /><div className="form-grid"><Field label="Bot ID" hint="留空保持已保存值。"><SecretInput visibilityLabel="Bot ID" autoComplete="off" value={botId} onChange={(e) => setBotId(e.target.value)} maxLength={256} /></Field><Field label="Bot Secret" hint="只写入，不回显。留空保持已保存值。"><SecretInput visibilityLabel="Bot Secret" autoComplete="off" value={botSecret} onChange={(e) => setBotSecret(e.target.value)} maxLength={1024} /></Field></div><Field label="允许执行指令的成员 UserID" hint="每行一个 UserID。名单为空时，不允许任何人执行指令。"><textarea rows={3} value={allowedUsersText} onChange={(e) => setAllowedUsersText(e.target.value)} maxLength={8192} spellCheck={false} /></Field><Field label="固定通知会话 ID" hint="通知目标只由管理员在此配置，不会随收到的消息变化。"><input value={settings.botNotificationChatId} onChange={(e) => setSettings({ ...settings, botNotificationChatId: e.target.value })} maxLength={256} /></Field></div></section><div className="save-bar"><span><Icon name="shield" />敏感凭据只写入服务端，不回显。</span><button className="button primary" type="submit" disabled={!!busy}>{busy === "settings" ? "正在保存…" : "保存设置"}</button></div></form>}
 
         {tab === "logs" && <section className="panel"><div className="panel-heading"><div><h2>最近运行日志</h2><p>仅记录状态与任务结果，不显示原始凭据或上游响应。</p></div><span className="badge neutral">{logs.length} 条</span></div>{logs.length ? <div className="table-scroll"><table className="log-table"><thead><tr><th>时间</th><th>级别</th><th>事件</th><th>说明</th></tr></thead><tbody>{logs.map((log) => <tr key={log.id}><td className="mono nowrap">{date(log.at)}</td><td><span className={`badge ${log.level === "error" ? "negative" : log.level === "warn" ? "warning" : "neutral"}`}>{{ info: "信息", warn: "警告", error: "错误" }[log.level]}</span></td><td className="mono">{log.event}</td><td>{log.message}</td></tr>)}</tbody></table></div> : <Empty title="暂无运行日志" text="执行检查或修改配置后，可在这里查看记录。" icon="logs" />}</section>}
 

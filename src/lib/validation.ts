@@ -12,13 +12,14 @@ export function verifyName(value:unknown){const name=string(value,100);if(!/^WW_
 export function verifyContent(value:unknown){const content=string(value,256);if(!/^[A-Za-z0-9_-]{1,256}$/.test(content))throw badRequest("验证文件内容应为企微提供的单行校验码");return content}
 export function parsedSettings(value:unknown,current:Settings):{settings:Settings,secrets:Record<string,string>}{
  const input=record(value);const settings={...current};const secrets:Record<string,string>={};
- for(const key of ["autoUpdate","allowManagedIpReplace","webhookEnabled","botEnabled"] as const)if(input[key]!==undefined)settings[key]=bool(input[key]);
+ for(const key of ["autoUpdate","allowManagedIpReplace","webhookEnabled","qrNotificationEnabled","botEnabled"] as const)if(input[key]!==undefined)settings[key]=bool(input[key]);
  for(const key of ["checkIntervalMinutes","loginCheckIntervalMinutes"] as const)if(input[key]!==undefined)settings[key]=interval(input[key]);
  if(input.pinnedIps!==undefined)settings.pinnedIps=ipList(input.pinnedIps);
  if(input.botAllowedUsers!==undefined){if(!Array.isArray(input.botAllowedUsers)||input.botAllowedUsers.length>30)throw badRequest();settings.botAllowedUsers=[...new Set(input.botAllowedUsers.map(x=>{const id=string(x,64);if(!/^[A-Za-z0-9_.@-]{1,64}$/.test(id))throw badRequest("机器人成员 UserID 格式不正确");return id}))]}
  if(input.botNotificationChatId!==undefined){settings.botNotificationChatId=string(input.botNotificationChatId,128);if(settings.botNotificationChatId&&!/^[A-Za-z0-9_.@-]{1,128}$/.test(settings.botNotificationChatId))throw badRequest("机器人通知会话 ID 格式不正确")}
  for(const key of ["webhookUrl","botId","botSecret"] as const)if(input[key]!==undefined){const v=string(input[key],2048);if(v){if(key==="webhookUrl"){try{validateWebhookUrl(v)}catch{throw badRequest("仅接受企业微信官方机器人 Webhook 地址")}}secrets[key]=v}}
  if(settings.autoUpdate&&!settings.allowManagedIpReplace)throw badRequest("启用自动更新前，请确认可信 IP 列表的接管方式");
+ if(settings.qrNotificationEnabled&&!settings.webhookEnabled)throw badRequest("推送登录二维码需要先启用群机器人 Webhook 通知");
  if(settings.botEnabled&&(!settings.botAllowedUsers.length||!settings.botNotificationChatId))throw badRequest("启用机器人必须填写允许的 UserID 和固定通知会话 ID");
  return {settings,secrets};
 }

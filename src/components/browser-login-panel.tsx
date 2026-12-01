@@ -19,7 +19,7 @@ type BrowserInput =
   | { kind: "key"; key: string }
   | { kind: "scroll"; deltaY: number; deltaX: number }
   | { kind: "pointer"; action: "down" | "move" | "up"; x: number; y: number };
-type Props = { api: Api; onImported: () => Promise<unknown> | void };
+type Props = { api: Api; onImported: () => Promise<unknown> | void; notificationPending?: boolean };
 type PointerState = { pointerId: number; x: number; y: number; lastMove: number };
 const MAX_PENDING_INPUTS = 24;
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
@@ -39,7 +39,7 @@ function CloseIcon() {
 }
 
 /** The browser runs on the server. No Cookie or worker control key enters this component. */
-export function BrowserLoginPanel({ api, onImported }: Props) {
+export function BrowserLoginPanel({ api, onImported, notificationPending }: Props) {
   const [available, setAvailable] = useState<boolean | null>(null);
   const [job, setJob] = useState<BrowserJob | null>(null);
   const [open, setOpen] = useState(false);
@@ -52,6 +52,8 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
   const [zoom, setZoom] = useState(100);
   const [keyboardActive, setKeyboardActive] = useState(false);
   const [manualVerifying, setManualVerifying] = useState(false);
+  const [groupLoginPending, setGroupLoginPending] = useState(false);
+  const pendingNotification = notificationPending ?? groupLoginPending;
   const apiRef = useRef(api);
   const importedRef = useRef(onImported);
   apiRef.current = api;
@@ -103,7 +105,7 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
     manualVerificationBusy.current = false;
     clearImage();
     if (mounted.current) {
-      setJob(null); setOpen(false); setText(""); setTextSending(false); setZoom(100); setKeyboardActive(false); setManualVerifying(false);
+      setJob(null); setOpen(false); setText(""); setTextSending(false); setZoom(100); setKeyboardActive(false); setManualVerifying(false); setGroupLoginPending(false);
     }
     return current;
   }, [clearImage]);
@@ -139,9 +141,10 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
   useEffect(() => {
     mounted.current = true;
     const generation = epoch.current;
-    void apiRef.current<{ available: boolean; active: BrowserJob | null }>("/browser-login").then((result) => {
+    void apiRef.current<{ available: boolean; active: BrowserJob | null; notificationPending?: boolean }>("/browser-login").then((result) => {
       if (!mounted.current || generation !== epoch.current) return;
       setAvailable(result.available);
+      setGroupLoginPending(result.notificationPending === true);
       if (result.active?.status === "waiting") { jobRef.current = result.active; setJob(result.active); }
     }).catch((reason) => {
       if (mounted.current && generation === epoch.current) {
@@ -178,7 +181,7 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
     const generation = epoch.current;
     try {
       const current = jobRef.current;
-      const next = current?.status === "waiting"
+      const next = current?.status === "waiting" && !pendingNotification
         ? await apiRef.current<BrowserJob>(`/browser-login/${encodeURIComponent(current.id)}/poll`, "POST", {})
         : await apiRef.current<BrowserJob>("/browser-login", "POST", {});
       if (!mounted.current || generation !== epoch.current) {
@@ -186,9 +189,9 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
         return;
       }
       if (next.status !== "waiting") { await receiveJob(next, generation); return; }
-      jobRef.current = next; setJob(next); setText(""); setZoom(100); setOpen(true);
+      jobRef.current = next; setJob(next); setText(""); setZoom(100); setOpen(true); setGroupLoginPending(false);
     } catch (reason) {
-      if (mounted.current && generation === epoch.current) setError(reason instanceof Error ? reason.message : "无法开启浏览器登录。");
+      if (mounted.current && generation === epoch.current) setError(pendingNotification ? "无法继续群二维码登录，请稍后重试。" : reason instanceof Error ? reason.message : "无法开启浏览器登录。");
     } finally {
       startBusy.current = false;
       if (mounted.current) setBusy(false);
@@ -507,7 +510,7 @@ export function BrowserLoginPanel({ api, onImported }: Props) {
       <div className="panel-heading"><div><h2>完整浏览器登录</h2><p>在群晖上的独立浏览器完成扫码和手机号验证，登录态自动导入。</p></div><span className={`badge ${available ? "positive" : "neutral"}`}>{available === null ? "正在检查服务" : available ? "浏览器服务已配置" : "浏览器服务未启用"}</span></div>
       <div className="panel-body remote-login-intro">
         <div><p>网页显示企业微信官方登录页面。用手机扫码；如果出现手机号、短信或图形验证，由你在窗口中完成，助手验证通过后自动加密保存 Cookie。</p><small>这是一次性的远程登录窗口，不读取你电脑默认浏览器的资料，也不会跳过企业微信验证。</small></div>
-        <button className="button primary" type="button" disabled={available !== true || busy} onClick={() => void startSession()}>{busy ? "正在开启…" : job?.status === "waiting" ? "继续浏览器登录" : "开启浏览器登录"}</button>
+        <button className="button primary" type="button" disabled={available !== true || busy} onClick={() => void startSession()}>{busy ? "正在开启…" : pendingNotification ? "继续群二维码登录" : job?.status === "waiting" ? "继续浏览器登录" : "开启浏览器登录"}</button>
       </div>
       {available === false && <div className="panel-footer"><span>请先启动配套的 office-weworkiphelper-browser 服务，恢复后即可在此完成登录。</span></div>}
       {error && !open && <div className="remote-card-message banner error" role="alert">{error}</div>}

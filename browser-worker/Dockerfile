@@ -13,6 +13,7 @@ COPY --chown=1026:100 src ./src
 COPY --chown=1026:100 tests ./tests
 COPY --chown=1026:100 scripts/smoke.mjs ./scripts/smoke.mjs
 COPY --chown=1026:100 scripts/keyboard-regression.mjs ./scripts/keyboard-regression.mjs
+COPY --chown=1026:100 scripts/qrcode-regression.mjs ./scripts/qrcode-regression.mjs
 COPY --chown=1026:100 seccomp_profile.json seccomp_profile.upstream.json THIRD_PARTY_NOTICES.md THIRD-PARTY-LICENSE.txt ./security/
 RUN npm test
 USER 1026:100

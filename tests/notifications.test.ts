@@ -1,8 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { notificationText, sendWebhook, validateWebhookUrl } from "../src/lib/notifications";
+import { notificationText, sendWebhook, sendWebhookImage, validateWebhookUrl } from "../src/lib/notifications";
+import {createHash} from "node:crypto";
 
 const webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=example-test-key";
+const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZgAAAABJRU5ErkJggg==","base64");
+
+test("QR image payload uses bounded PNG bytes, base64 and the required MD5 without redirects",async()=>{
+ await sendWebhookImage(webhook,png,(async(url,init)=>{assert.equal(url,webhook);assert.equal(init?.redirect,"error");assert.deepEqual(JSON.parse(String(init?.body)),{msgtype:"image",image:{base64:png.toString("base64"),md5:createHash("md5").update(png).digest("hex")}});return Response.json({errcode:0})}) as typeof fetch);
+});
+
+test("invalid or oversized QR data cannot start a Webhook request",async()=>{
+ let requests=0;const fetcher=(async()=>{requests++;return Response.json({errcode:0})}) as typeof fetch;
+ for(const image of [new Uint8Array(),Buffer.from("not a QR image"),Buffer.concat([png,Buffer.alloc(512*1024)])])await assert.rejects(sendWebhookImage(webhook,image,fetcher));
+ await assert.rejects(sendWebhookImage("https://evil.example",png,fetcher));assert.equal(requests,0);
+});
+
+test("QR sends require a positive acknowledgement and keep raw upstream errors private",async()=>{
+ await assert.rejects(sendWebhookImage(webhook,png,(async()=>Response.json({errcode:1,errmsg:"private fixture detail"})) as typeof fetch),error=>error instanceof Error&&!error.message.includes("private fixture detail")&&!error.message.includes("example-test-key"));
+});
 
 test("webhook URL is restricted to one official HTTPS endpoint and one key", () => {
   assert.equal(validateWebhookUrl(webhook), webhook);

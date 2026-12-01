@@ -19,12 +19,17 @@ ok(x.res.headers.get("content-security-policy").includes("nonce-")&&!x.res.heade
 ok(x.res.headers.get("x-content-type-options")==="nosniff","nosniff");
 x=await request("/api/bootstrap");ok(x.data.initialized===false,"test directory must be fresh");
 x=await request("/api/settings");ok(x.res.status===401,"anonymous settings denied");
+x=await request("/api/state");ok(x.res.status===401,"anonymous notification metadata denied");
+x=await request("/api/notifications/login-qr/resend","POST",{});ok(x.res.status===401,"anonymous QR resend denied");
 const token=readFileSync("/app/data/setup-token","utf8").trim();const password=randomBytes(24).toString("base64url");
 x=await request("/api/setup","POST",{setupToken:token,password});ok(x.res.status===200,"setup");
 x=await request("/api/setup","POST",{setupToken:token,password});ok(x.res.status===409,"one-time setup");
 x=await request("/api/login","POST",{password});ok(x.res.status===200,"login");
 const setCookie=x.res.headers.getSetCookie()[0];ok(/httponly/i.test(setCookie)&&/samesite=strict/i.test(setCookie),"HttpOnly Strict");
 cookie=setCookie.split(";")[0];x=await request("/api/status");ok(x.res.status===200&&x.data.authenticated,"session status");csrf=x.data.csrfToken;
+x=await request("/api/state");ok(x.res.status===200&&x.data.notificationLogin.enabled===false&&x.data.notificationLogin.active===false&&!JSON.stringify(x.data).includes("webhookUrl"),"QR notification defaults off and metadata is private");
+x=await request("/api/notifications/login-qr/resend","POST",{},{headers:{"X-CSRF-Token":""}});ok(x.res.status===403,"QR resend CSRF deny");
+x=await request("/api/notifications/login-qr/resend","POST",{});ok(x.res.status===409&&x.data.code==="QR_NOTIFICATION_DISABLED","QR resend requires saved opt-in configuration");
 x=await request("/api/settings","PUT",{autoUpdate:true},{headers:{"X-CSRF-Token":""}});ok(x.res.status===403,"CSRF deny");
 x=await request("/api/settings","PUT",{autoUpdate:true},{headers:{origin:"https://attacker.invalid"}});ok(x.res.status===403,"Origin deny");
 x=await request("/api/apps","POST",{id:"5629500000000000",name:"本地验证应用",enabled:false});ok(x.res.status===201,"add disabled app");

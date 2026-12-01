@@ -15,4 +15,9 @@ for sandbox in false true; do
     --cap-drop ALL --security-opt no-new-privileges:true --security-opt "seccomp=$profile" \
     --env "CHROMIUM_SANDBOX=$sandbox" \
     weworkiphelper-browser:1.0.0 node scripts/keyboard-regression.mjs
+  timeout 180s docker run --rm --name "$check_name" --network none --no-healthcheck \
+    --user 1026:100 --read-only --tmpfs /tmp:size=768m,mode=1777 --shm-size=256m \
+    --cap-drop ALL --security-opt no-new-privileges:true --security-opt "seccomp=$profile" \
+    --env "CHROMIUM_SANDBOX=$sandbox" \
+    weworkiphelper-browser:1.0.0 node scripts/qrcode-regression.mjs
 done

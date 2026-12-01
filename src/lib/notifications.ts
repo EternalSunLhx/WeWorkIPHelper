@@ -1,3 +1,5 @@
+import {createHash} from "node:crypto";
+
 /** Notifications are deliberately limited to the official WeCom webhook endpoint. */
 export function validateWebhookUrl(value: string): string {
   let url: URL;
@@ -46,12 +48,24 @@ export async function sendWebhook(
 ): Promise<void> {
   const url = validateWebhookUrl(value);
   const text = notificationText(message);
+  return postWebhook(url, {msgtype:"text",text:{content:text}}, fetcher);
+}
+
+/** This accepts only a bounded PNG produced by the dedicated QR crop endpoint. */
+export async function sendWebhookImage(value:string,image:Uint8Array,fetcher:typeof fetch=fetch):Promise<void>{
+  const url=validateWebhookUrl(value);
+  const bytes=Buffer.from(image);
+  if(bytes.length<8||bytes.length>512*1024||!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw new Error("二维码图片格式或大小不正确");
+  return postWebhook(url,{msgtype:"image",image:{base64:bytes.toString("base64"),md5:createHash("md5").update(bytes).digest("hex")}},fetcher);
+}
+
+async function postWebhook(url:string,payload:unknown,fetcher:typeof fetch):Promise<void>{
   try {
     const response = await fetcher(url, {
       method: "POST",
       redirect: "error",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ msgtype: "text", text: { content: text } }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok || !response.body) throw new Error("rejected");
@@ -69,8 +83,8 @@ export async function sendWebhook(
     } finally {
       await reader.cancel().catch(() => {});
     }
-    const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!payload || typeof payload !== "object" || !("errcode" in payload) || payload.errcode !== 0) {
+    const acknowledgment: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!acknowledgment || typeof acknowledgment !== "object" || !("errcode" in acknowledgment) || acknowledgment.errcode !== 0) {
       throw new Error("rejected");
     }
   } catch {

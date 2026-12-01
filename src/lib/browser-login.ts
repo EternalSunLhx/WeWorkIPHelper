@@ -1,15 +1,18 @@
-import {randomToken} from "./crypto";
+import {randomToken,tokenHash} from "./crypto";
 import {AppError,isAppError,badRequest} from "./errors";
 import {isWecomError} from "./wecom";
 import type {Store} from "./store";
 import type {Engine} from "./engine";
 import {mkdirSync,existsSync,lstatSync,readFileSync,writeFileSync,chmodSync} from "node:fs";
 import {join,resolve} from "node:path";
+import {validateWebhookUrl} from "./notifications";
 
 const TTL=15*60_000;
 const MAX_HISTORY=16;
 const POLL_INTERVAL=2_000;
 const MAX_JPEG=2*1024*1024;
+const MAX_QR=512*1024;
+const QR_REFRESH_AGE=4*60_000;
 const ID=/^[A-Za-z0-9_-]{32,128}$/;
 const KEYS=new Set(["Tab","Shift+Tab","Enter","Backspace","Delete","Escape","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Control+A"]);
 
@@ -20,6 +23,7 @@ export type BrowserInput=
  |{kind:"key";key:string}
  |{kind:"scroll";deltaX:number;deltaY:number};
 export type WorkerMetadata={id:string;width:1280;height:800;expiresAt:number;status:"active"};
+export type WorkerLoginState={phase:"qr"|"verification"|"authenticated"|"unknown";qrAgeMs:number|null;expired:boolean};
 export interface BrowserWorkerAdapter{
  create(id:string):Promise<WorkerMetadata>;
  metadata(id:string):Promise<WorkerMetadata>;
@@ -27,11 +31,14 @@ export interface BrowserWorkerAdapter{
  input(id:string,input:BrowserInput):Promise<void>;
  cookie(id:string):Promise<string|null>;
  close(id:string):Promise<void>;
+ loginState?(id:string):Promise<WorkerLoginState>;
+ qrcode?(id:string):Promise<Uint8Array>;
+ refreshQr?(id:string):Promise<WorkerLoginState>;
 }
 export type BrowserLoginStatus="waiting"|"success"|"expired"|"cancelled";
 export type BrowserLoginStage="awaiting_login"|"verifying"|"verification_rejected"|"verification_unavailable"|"verification_busy"|"credential_invalid"|"saved";
 export type BrowserLoginPublic={id:string;status:BrowserLoginStatus;stage:BrowserLoginStage;width:1280;height:800;expiresAt:number;message:string};
-type Job=BrowserLoginPublic&{owner:string;generation:string;ready:boolean;busy:boolean;nextPollAt:number;createdAt:number;lastFailureStage?:BrowserLoginStage;closePromise?:Promise<void>};
+type Job=BrowserLoginPublic&{owner:string;generation:string;ready:boolean;busy:boolean;qrBusy:boolean;qrPending?:Promise<WorkerLoginState>;nextPollAt:number;createdAt:number;lastFailureStage?:BrowserLoginStage;closePromise?:Promise<void>};
 type Importer=Pick<Engine,"importCookie">;
 export interface BrowserLoginOptions{worker:BrowserWorkerAdapter|null;now?:()=>number;cleanupIntervalMs?:number}
 
@@ -103,7 +110,7 @@ export class HttpBrowserWorker implements BrowserWorkerAdapter{
  private sessionPath(id:string){if(!ID.test(id))throw badRequest("浏览器会话标识不正确");return "/sessions/"+encodeURIComponent(id)}
  private async json(path:string,method="GET",payload?:unknown,timeout?:number):Promise<Record<string,unknown>>{
   const response=await this.request(path,method,payload,timeout);
-  if(!response.headers.get("content-type")?.toLowerCase().startsWith("application/json")){await response.body?.cancel();throw workerError(502)}
+  if(response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="application/json"){await response.body?.cancel();throw workerError(502)}
   try{return asRecord(JSON.parse(Buffer.from(await responseBytes(response,65536)).toString("utf8")))}catch{throw workerError(502)}
  }
  private checkedMetadata(value:Record<string,unknown>,id:string):WorkerMetadata{
@@ -121,6 +128,20 @@ export class HttpBrowserWorker implements BrowserWorkerAdapter{
  }
  async input(id:string,input:BrowserInput){const response=await this.request(this.sessionPath(id)+"/input","POST",validateBrowserInput(input),30_000);await response.body?.cancel()}
  async cookie(id:string){const result=await this.json(this.sessionPath(id)+"/cookie");if(result.cookie===null)return null;if(typeof result.cookie!=="string"||result.cookie.length>16384||/[\r\n\0]/.test(result.cookie))throw workerError(502);return result.cookie}
+ private checkedLoginState(value:Record<string,unknown>):WorkerLoginState{
+  if(Object.keys(value).length!==3||!["phase","qrAgeMs","expired"].every(key=>Object.hasOwn(value,key))||!["qr","verification","authenticated","unknown"].includes(value.phase as string)||typeof value.expired!=="boolean"||value.qrAgeMs!==null&&(typeof value.qrAgeMs!=="number"||!Number.isSafeInteger(value.qrAgeMs)||value.qrAgeMs<0))throw workerError(502);
+  return {phase:value.phase as WorkerLoginState["phase"],qrAgeMs:value.qrAgeMs as number|null,expired:value.expired};
+ }
+ async loginState(id:string){return this.checkedLoginState(await this.json(this.sessionPath(id)+"/login-state"))}
+ async refreshQr(id:string){return this.checkedLoginState(await this.json(this.sessionPath(id)+"/refresh-qr","POST",{},30_000))}
+ async qrcode(id:string){
+  const response=await this.request(this.sessionPath(id)+"/qrcode","GET",undefined,15_000);
+  if(response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="image/png"){await response.body?.cancel();throw workerError(502)}
+  const bytes=await responseBytes(response,MAX_QR),data=Buffer.from(bytes);
+  const signature=Buffer.from([137,80,78,71,13,10,26,10]),end=Buffer.from([0,0,0,0,73,69,78,68,174,66,96,130]);
+  if(data.length<45||!data.subarray(0,8).equals(signature)||data.readUInt32BE(8)!==13||data.toString("ascii",12,16)!=="IHDR"||!data.subarray(-12).equals(end)||data.readUInt32BE(16)<1||data.readUInt32BE(16)>1280||data.readUInt32BE(20)<1||data.readUInt32BE(20)>800)throw workerError(502);
+  return bytes;
+ }
  async close(id:string){try{const response=await this.request(this.sessionPath(id),"DELETE");await response.body?.cancel()}catch(e){if(isWorkerHttpError(e)&&e.status===404)return;throw e}}
 }
 
@@ -136,6 +157,16 @@ export class BrowserLoginManager{
  get available(){return this.worker!==null}
  private ownerAlive(owner:string){if(!/^[a-f0-9]{64}$/.test(owner))return false;return !!this.store.db.prepare("SELECT hash FROM sessions WHERE hash=? AND expires>?").get(owner,this.now())}
  private requireOwner(owner:string){if(!this.ownerAlive(owner))throw new AppError(401,"UNAUTHENTICATED","登录已失效，请重新登录")}
+ private notificationOwner():string|null{
+  const settings=this.store.settings();
+  if(!this.store.initialized||settings.qrNotificationEnabled!==true||settings.webhookEnabled!==true)return null;
+  try{const webhook=validateWebhookUrl(this.store.secret("webhookUrl"));return "notification:"+tokenHash(JSON.stringify([true,true,webhook]))}catch{return null}
+ }
+ private isNotification(job:Job){return job.owner.startsWith("notification:")}
+ private hasValidCredential(){const login=this.store.loginState();return login.configured===true&&login.valid===true}
+ private actorAlive(owner:string){return owner.startsWith("notification:")?this.notificationOwner()===owner:this.ownerAlive(owner)}
+ private requireNotification(){const owner=this.notificationOwner();if(!owner)throw new AppError(409,"NOTIFICATION_DISABLED","二维码通知未启用或群机器人配置不可用");return owner}
+ private notFound(){return new AppError(404,"BROWSER_NOT_FOUND","浏览器会话不存在")}
  private generation(){return this.store.get("credential-generation")||"0"}
  private public(job:Job):BrowserLoginPublic{return {id:job.id,status:job.status,stage:job.stage,width:1280,height:800,expiresAt:job.expiresAt,message:job.message}}
  private verificationState(job:Job,stage:BrowserLoginStage,message:string,failure=false){
@@ -160,13 +191,15 @@ export class BrowserLoginManager{
  private sweep(){
   for(const job of this.jobs.values())if(job.status==="waiting"){
    if(job.expiresAt<=this.now())void this.finish(job,"expired","独立浏览器会话已过期，请重新打开");
-   else if(!this.ownerAlive(job.owner)||job.generation!==this.generation())void this.finish(job,"cancelled","管理会话或登录配置已变化，请重新打开独立浏览器");
+   else if(!this.actorAlive(job.owner)||job.generation!==this.generation()||this.isNotification(job)&&this.hasValidCredential())void this.finish(job,"cancelled","管理会话或登录配置已变化，请重新打开独立浏览器");
   }
   this.prune();
  }
  private guard(job:Job,owner:string,checkGeneration=true){
-  if(!this.ownerAlive(owner)){void this.finish(job,"cancelled","管理会话已结束，请重新登录");throw new AppError(401,"UNAUTHENTICATED","登录已失效，请重新登录")}
-  if(job.owner!==owner||this.jobs.get(job.id)!==job)throw new AppError(404,"BROWSER_NOT_FOUND","浏览器会话不存在");
+  // Ownership is checked first: a stale background request cannot cancel a job
+  // that a real administrator has atomically taken over.
+  if(job.owner!==owner||this.jobs.get(job.id)!==job)throw this.notFound();
+  if(!this.actorAlive(owner)){void this.finish(job,"cancelled","管理会话或通知配置已变化，请重新打开");if(owner.startsWith("notification:"))throw new AppError(409,"NOTIFICATION_DISABLED","二维码通知配置已变化，后台登录已停止");throw new AppError(401,"UNAUTHENTICATED","登录已失效，请重新登录")}
   if(job.expiresAt<=this.now()){void this.finish(job,"expired","独立浏览器会话已过期，请重新打开");throw new AppError(410,"BROWSER_EXPIRED","浏览器会话已过期，请重新打开")}
   if(job.status!=="waiting")throw new AppError(410,"BROWSER_ENDED","浏览器会话已结束");
   if(checkGeneration&&job.generation!==this.generation()){void this.finish(job,"cancelled","登录配置已变化，请重新打开独立浏览器");throw new AppError(409,"CREDENTIAL_CHANGED","登录配置已变化，请重新打开独立浏览器")}
@@ -175,6 +208,12 @@ export class BrowserLoginManager{
   this.requireOwner(owner);this.sweep();
   const job=this.jobs.get(id);
   if(!job||job.owner!==owner)throw new AppError(404,"BROWSER_NOT_FOUND","浏览器会话不存在");
+  return job;
+ }
+ private getNotification(id:string){
+  this.sweep();const job=this.jobs.get(id);
+  if(!job||!this.isNotification(job))throw this.notFound();
+  if(job.owner!==this.requireNotification())throw new AppError(409,"NOTIFICATION_DISABLED","二维码通知配置已变化，后台登录已停止");
   return job;
  }
  private startCleanup(){
@@ -186,26 +225,59 @@ export class BrowserLoginManager{
  async status(owner:string){
   this.requireOwner(owner);this.sweep();
   const own=[...this.jobs.values()].filter(job=>job.owner===owner).at(-1);
-  return {available:this.available,active:own?this.public(own):null};
+  return {available:this.available,active:own?this.public(own):null,notificationPending:!!this.active&&this.isNotification(this.active)};
+ }
+ private async adopt(job:Job,owner:string){
+  if(this.isNotification(job)){this.requireOwner(owner);job.owner=owner;job.nextPollAt=0}
+  if(job.owner!==owner)throw new AppError(409,"BROWSER_IN_USE","另一个管理会话正在使用独立浏览器，请稍后重试");
+  // Wait for an already-sent refresh before returning the interactive job. Its
+  // stale notification actor is invalidated immediately, and cannot close it.
+  if(job.qrPending)await job.qrPending.catch(()=>{});
+  this.guard(job,owner);
+  return this.public(job);
  }
  async create(owner:string){
   this.requireOwner(owner);this.sweep();
   if(!this.worker)throw new AppError(503,"BROWSER_UNAVAILABLE","尚未启用独立浏览器登录，请检查部署配置");
   const active=this.currentActive();
-  if(active){if(active.owner!==owner)throw new AppError(409,"BROWSER_IN_USE","另一个管理会话正在使用独立浏览器，请稍后重试");return this.public(active)}
+  if(active)return this.adopt(active,owner);
   await Promise.all([...this.closing]);this.requireOwner(owner);this.sweep();
-  if(this.active){if(this.active.owner!==owner)throw new AppError(409,"BROWSER_IN_USE","另一个管理会话正在使用独立浏览器，请稍后重试");return this.public(this.active)}
-  const job:Job={id:randomToken(),owner,generation:this.generation(),status:"waiting",stage:"awaiting_login",width:1280,height:800,expiresAt:this.now()+TTL,message:"正在启动独立浏览器…",ready:false,busy:false,nextPollAt:0,createdAt:this.now()};
+  if(this.active)return this.adopt(this.active,owner);
+  return this.startJob(owner);
+ }
+ async createNotification(){
+  const owner=this.requireNotification();this.sweep();
+  if(!this.worker)throw new AppError(503,"BROWSER_UNAVAILABLE","尚未启用独立浏览器登录，请检查部署配置");
+  if(this.hasValidCredential())throw new AppError(409,"CREDENTIAL_VALID","企业微信登录已有效，无需推送二维码");
+  const existing=this.currentActive();if(existing){if(existing.owner!==owner)throw new AppError(409,"BROWSER_IN_USE","管理页面正在使用独立浏览器，后台二维码通知不接管该会话");return this.public(existing)}
+  await Promise.all([...this.closing]);
+  if(this.requireNotification()!==owner)throw new AppError(409,"NOTIFICATION_DISABLED","二维码通知配置已变化，后台登录已停止");
+  this.sweep();
+  if(this.hasValidCredential())throw new AppError(409,"CREDENTIAL_VALID","企业微信登录已有效，无需推送二维码");
+  const reserved=this.currentActive();if(reserved){if(reserved.owner!==owner)throw new AppError(409,"BROWSER_IN_USE","管理页面正在使用独立浏览器，后台二维码通知不接管该会话");return this.public(reserved)}
+  return this.startJob(owner);
+ }
+ private async startJob(owner:string){
+  const job:Job={id:randomToken(),owner,generation:this.generation(),status:"waiting",stage:"awaiting_login",width:1280,height:800,expiresAt:this.now()+TTL,message:"正在启动独立浏览器…",ready:false,busy:false,qrBusy:false,nextPollAt:0,createdAt:this.now()};
   this.jobs.set(job.id,job);this.active=job;this.startCleanup();
   try{
-   const created=await this.worker.create(job.id);
-   this.guard(job,owner);
+   const created=await this.worker!.create(job.id);
+   // Initial worker startup belongs to the job lifecycle, so a takeover during
+   // startup keeps its eventual worker rather than leaving it permanently busy.
+   this.guard(job,job.owner);
    if(created.id!==job.id||created.width!==1280||created.height!==800||created.status!=="active"||!Number.isFinite(created.expiresAt)||created.expiresAt<=this.now())throw workerError(502);
    job.expiresAt=Math.min(job.expiresAt,created.expiresAt);job.ready=true;job.message="请在浏览器画面中完成企业微信扫码、手机号及验证码验证";
+   this.guard(job,owner);
    return this.public(job);
   }catch(e){
+   if(job.owner!==owner){
+    // A taken-over startup still needs lifecycle cleanup if the worker never
+    // became usable. Successful late startup is retained for the new owner.
+    if(!job.ready&&job.status==="waiting")await this.finish(job,"cancelled","独立浏览器未能启动，请稍后重试",true);
+    throw this.notFound();
+   }
    await this.finish(job,"cancelled","独立浏览器未能启动，请稍后重试",true);
-   this.requireOwner(owner);
+   if(!owner.startsWith("notification:"))this.requireOwner(owner);
    if(isAppError(e))throw e;
    if(isWorkerHttpError(e)&&e.status===409)throw new AppError(409,"BROWSER_IN_USE","独立浏览器尚在清理上次会话，请稍后重试");
    throw workerError();
@@ -219,6 +291,7 @@ export class BrowserLoginManager{
  async input(owner:string,id:string,value:unknown){
   const job=this.getOwned(owner,id);this.guard(job,owner);
   if(!job.ready)throw new AppError(409,"BROWSER_STARTING","独立浏览器正在启动，请稍候");
+  if(job.qrBusy)throw new AppError(409,"BROWSER_BUSY","二维码正在刷新，请稍候再操作");
   const input=validateBrowserInput(value);
   try{await this.worker!.input(id,input);this.guard(job,owner);return {ok:true}}catch(e){if(isWorkerHttpError(e)&&e.status===404){await this.finish(job,"expired","独立浏览器会话已结束，请重新打开");this.requireOwner(owner);throw new AppError(410,"BROWSER_EXPIRED","独立浏览器会话已结束，请重新打开")}if(isAppError(e))throw e;throw workerError()}
  }
@@ -227,15 +300,58 @@ export class BrowserLoginManager{
   await this.finish(job,"cancelled","已关闭独立浏览器");
   this.requireOwner(owner);this.prune();return {ok:true};
  }
+ async cancelNotification(id:string){
+  const job=this.jobs.get(id);if(!job||!this.isNotification(job))throw this.notFound();
+  await this.finish(job,"cancelled","已停止后台二维码登录");this.prune();return {ok:true};
+ }
+ async notificationState(id:string):Promise<WorkerLoginState>{
+  const job=this.getNotification(id),owner=job.owner;this.guard(job,owner);
+  if(!job.ready)throw new AppError(409,"BROWSER_STARTING","独立浏览器正在启动，请稍候");
+  if(!this.worker?.loginState)throw new AppError(503,"BROWSER_QR_UNAVAILABLE","浏览器服务尚不支持二维码通知");
+  const state=await this.worker.loginState(id);this.guard(job,owner);return state;
+ }
+ async notificationQr(id:string){
+  const job=this.getNotification(id),owner=job.owner;this.guard(job,owner);
+  if(!job.ready)throw new AppError(409,"BROWSER_STARTING","独立浏览器正在启动，请稍候");
+  if(!this.worker?.qrcode||!this.worker.loginState)throw new AppError(503,"BROWSER_QR_UNAVAILABLE","浏览器服务尚不支持二维码通知");
+  const state=await this.worker.loginState(id);this.guard(job,owner);
+  if(state.phase!=="qr"||state.expired||state.qrAgeMs!==null&&state.qrAgeMs>=5*60_000)throw new AppError(409,"BROWSER_QR_UNAVAILABLE","当前二维码不可用，请等待刷新或在管理页面完成验证");
+  const image=await this.worker.qrcode(id);this.guard(job,owner);return image;
+ }
+ private async refreshQr(job:Job,owner:string){
+  this.guard(job,owner);
+  if(!job.ready)throw new AppError(409,"BROWSER_STARTING","独立浏览器正在启动，请稍候");
+  if(!this.worker?.refreshQr||!this.worker.loginState)throw new AppError(503,"BROWSER_QR_UNAVAILABLE","浏览器服务尚不支持二维码刷新");
+  const readState=this.worker.loginState.bind(this.worker),refresh=this.worker.refreshQr.bind(this.worker);
+  if(job.qrBusy)throw new AppError(409,"BROWSER_BUSY","二维码正在刷新，请稍候");
+  job.qrBusy=true;
+  const pending=(async()=>{try{
+   const before=await readState(job.id);this.guard(job,owner);
+   if(before.phase!=="qr")throw new AppError(409,"BROWSER_QR_UNAVAILABLE","当前页面不允许刷新二维码，请继续完成验证");
+   const result=await refresh(job.id);this.guard(job,owner);return result;
+  }finally{job.qrBusy=false;job.qrPending=undefined}})();
+  job.qrPending=pending;return pending;
+ }
+ async refreshNotificationQr(id:string){const job=this.getNotification(id);return this.refreshQr(job,job.owner)}
+ async pollNotification(id:string){const job=this.getNotification(id);return this.pollJob(job,job.owner,false)}
  async poll(owner:string,id:string){
   const job=this.getOwned(owner,id);
+  return this.pollJob(job,owner,true);
+ }
+ private async pollJob(job:Job,owner:string,autoRefresh:boolean){
   if(job.status!=="waiting")return this.public(job);
   this.guard(job,owner);
   if(!job.ready||job.busy||this.now()<job.nextPollAt)return this.public(job);
   job.busy=true;job.nextPollAt=this.now()+POLL_INTERVAL;
   try{
-   const candidate=await this.worker!.cookie(id);this.guard(job,owner);
-   if(!candidate){this.verificationState(job,"awaiting_login","等待取得完整登录凭据，请在远程画面中完成扫码及必要的手机号验证");return this.public(job)}
+   const candidate=await this.worker!.cookie(job.id);this.guard(job,owner);
+   if(!candidate){
+    if(autoRefresh&&this.worker?.loginState&&this.worker.refreshQr&&!job.qrBusy){
+     const state=await this.worker.loginState(job.id);this.guard(job,owner);
+     if(state.phase==="qr"&&(state.expired||state.qrAgeMs!==null&&state.qrAgeMs>=QR_REFRESH_AGE))await this.refreshQr(job,owner);
+    }
+    this.verificationState(job,"awaiting_login","等待取得完整登录凭据，请在远程画面中完成扫码及必要的手机号验证");return this.public(job);
+   }
    this.verificationState(job,"verifying","已取得登录凭据，正在向企业微信验证；验证通过后自动保存并关闭窗口");
    const priorGeneration=job.generation;
    try{
@@ -255,11 +371,12 @@ export class BrowserLoginManager{
    if(this.generation()!==String(Number(priorGeneration)+1)){await this.finish(job,"cancelled","登录配置已变化，请重新打开独立浏览器");throw new AppError(409,"CREDENTIAL_CHANGED","登录配置已变化，请重新打开独立浏览器")}
    job.generation=this.generation();
    await this.finish(job,"success","企业微信登录成功，凭据已验证并加密保存");
-   this.requireOwner(owner);this.prune();return this.public(job);
+   if(!owner.startsWith("notification:"))this.requireOwner(owner);this.prune();return this.public(job);
   }catch(e){
-   if(isWorkerHttpError(e)&&e.status===404){await this.finish(job,"expired","独立浏览器会话已结束，请重新打开");this.requireOwner(owner);return this.public(job)}
+   if(job.owner!==owner)throw this.notFound();
+   if(isWorkerHttpError(e)&&e.status===404){await this.finish(job,"expired","独立浏览器会话已结束，请重新打开");if(!owner.startsWith("notification:"))this.requireOwner(owner);return this.public(job)}
    if(isAppError(e)){
-    if(["UNAUTHENTICATED","CREDENTIAL_CHANGED","BROWSER_EXPIRED","BROWSER_ENDED"].includes(e.code))await this.finish(job,job.expiresAt<=this.now()?"expired":"cancelled","会话已结束，请重新打开独立浏览器");
+    if(["UNAUTHENTICATED","NOTIFICATION_DISABLED","CREDENTIAL_CHANGED","BROWSER_EXPIRED","BROWSER_ENDED"].includes(e.code))await this.finish(job,job.expiresAt<=this.now()?"expired":"cancelled","会话已结束，请重新打开独立浏览器");
     throw e;
    }
    this.guard(job,owner);this.verificationState(job,"verification_unavailable","暂时无法读取或验证远程浏览器的登录信息，请稍候重试；凭据尚未保存",true);return this.public(job);
