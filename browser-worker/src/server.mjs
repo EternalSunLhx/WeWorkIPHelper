@@ -5,6 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {BrowserManager,validId} from "./manager.mjs";
 import {WorkerError,invalid} from "./errors.mjs";
+import {launchModeDetails} from "./launch.mjs";
 export function loadControlKey(file=process.env.BROWSER_CONTROL_KEY_FILE||"/run/browser-control/control.key"){
  const info=lstatSync(file);if(!info.isFile()||info.isSymbolicLink()||process.platform!=="win32"&&(info.mode&0o077)!==0)throw new Error("Browser control key permissions invalid");
  const key=readFileSync(file,"utf8").trim();if(!/^[A-Za-z0-9_-]{43}$/.test(key)||Buffer.from(key,"base64url").length!==32||Buffer.from(key,"base64url").toString("base64url")!==key||new Set(key).size<16)throw new Error("Browser control key invalid");return key;
@@ -38,5 +39,5 @@ export function createServer({key,manager=new BrowserManager()}={}){
  server.on("close",()=>void manager.stop());return {server,manager};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- try{const key=loadControlKey();const {server,manager}=createServer({key});const port=Number(process.env.BROWSER_WORKER_PORT||3001);if(!Number.isInteger(port)||port<1||port>65535)throw Error();server.listen(port,"0.0.0.0",()=>console.info("[browser-worker] ready"));let stopping=false;for(const signal of ["SIGTERM","SIGINT"])process.on(signal,()=>{if(stopping)return;stopping=true;server.close();void manager.stop().finally(()=>process.exit(0));setTimeout(()=>process.exit(1),10000).unref()})}catch{console.error("[browser-worker] startup failed: verify control key file and configuration");process.exitCode=1}
+ try{const key=loadControlKey();const {server,manager}=createServer({key});const port=Number(process.env.BROWSER_WORKER_PORT||3001);if(!Number.isInteger(port)||port<1||port>65535)throw Error();console.info("[browser-worker] "+JSON.stringify({...launchModeDetails(manager.launchOptions.chromiumSandbox),evidence:"requested-configuration-only"}));server.listen(port,"0.0.0.0",()=>console.info("[browser-worker] ready"));let stopping=false;for(const signal of ["SIGTERM","SIGINT"])process.on(signal,()=>{if(stopping)return;stopping=true;server.close();void manager.stop().finally(()=>process.exit(0));setTimeout(()=>process.exit(1),10000).unref()})}catch(error){console.error(error instanceof WorkerError&&error.code==="INVALID_BROWSER_CONFIGURATION"?"[browser-worker] startup failed: CHROMIUM_SANDBOX must be exactly true or false":"[browser-worker] startup failed: verify control key file and configuration");process.exitCode=1}
 }

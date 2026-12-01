@@ -2,6 +2,7 @@ import {chromium} from "playwright-core";
 import {WorkerError,invalid} from "./errors.mjs";
 import {createNetworkPolicy,allowedUrl,START_URL} from "./policy.mjs";
 import {typeRemoteText} from "./keyboard.mjs";
+import {chromiumLaunchOptions} from "./launch.mjs";
 export const WIDTH=1280,HEIGHT=800,SESSION_TTL=15*60_000,IDLE_TTL=90_000;
 const KEYS=new Set(["Tab","Shift+Tab","Enter","Backspace","Delete","Escape","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Control+A"]);
 export function validId(value){return typeof value==="string"&&/^[A-Za-z0-9_-]{32,128}$/.test(value)}
@@ -31,7 +32,7 @@ function cookieString(items){
  const value=[...chosen].map(([k,v])=>k+"="+v).join("; ");if(value.length>16384)throw new WorkerError(413,"COOKIE_TOO_LARGE","登录 Cookie 内容过大");return value;
 }
 export class BrowserManager{
- constructor({launch=options=>chromium.launch(options),now=Date.now,networkPolicy=createNetworkPolicy(),log=()=>{}}={}){this.launch=launch;this.now=now;this.networkPolicy=networkPolicy;this.log=log;this.active=null;this.starting=false;this.closing=null;this.stopped=false;this.timer=setInterval(()=>void this.cleanup(),5000);this.timer.unref()}
+ constructor({launch=options=>chromium.launch(options),now=Date.now,networkPolicy=createNetworkPolicy(),log=()=>{},environment=process.env}={}){this.launchOptions=chromiumLaunchOptions(environment);this.launch=launch;this.now=now;this.networkPolicy=networkPolicy;this.log=log;this.active=null;this.starting=false;this.closing=null;this.stopped=false;this.timer=setInterval(()=>void this.cleanup(),5000);this.timer.unref()}
  metadata(session){return{id:session.id,width:WIDTH,height:HEIGHT,expiresAt:session.expiresAt,status:"active"}}
  live(id,{touch=true}={}){
   const s=this.active;
@@ -44,7 +45,7 @@ export class BrowserManager{
   await this.cleanup();if(this.active||this.starting)throw new WorkerError(409,"SESSION_BUSY","已有浏览器会话，请先结束或等待过期");this.starting=true;
   const s={id,createdAt:this.now(),expiresAt:this.now()+SESSION_TTL,lastSeen:this.now(),creating:true,closing:false,browser:null,context:null,pages:[],page:null,queue:Promise.resolve(),pending:0,pointerDown:false,screenshotBusy:false,inputTimes:[]};this.active=s;
   try{
-   s.browser=await this.launch({headless:true,chromiumSandbox:true,timeout:20000,args:["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
+   s.browser=await this.launch({...this.launchOptions,args:[...this.launchOptions.args]});
    if(this.active!==s||s.closing){await s.browser.close().catch(()=>{});throw new WorkerError(404,"SESSION_NOT_FOUND","浏览器会话已取消")}
    s.browser.on("disconnected",()=>{if(this.active===s){this.active=null;s.closing=true}});
    s.context=await s.browser.newContext({viewport:{width:WIDTH,height:HEIGHT},screen:{width:WIDTH,height:HEIGHT},deviceScaleFactor:1,locale:"zh-CN",timezoneId:"Asia/Shanghai",acceptDownloads:false,ignoreHTTPSErrors:false,serviceWorkers:"block",permissions:[],colorScheme:"light"});

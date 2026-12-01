@@ -35,19 +35,33 @@
 - 建议独立 `shm_size: 256m`，不使用宿主机 IPC。
 - 建议内存上限 1536 MiB。
 - `no-new-privileges:true`。
-- 使用随项目提供的 `seccomp_profile.json`，保留 Chromium 自身沙箱。
+- 配套群晖 Compose 显式设置 `CHROMIUM_SANDBOX: "false"`，不添加自定义 seccomp。
 - 不挂载用户浏览器目录、群晖共享文件或 Docker socket。
 
 ## 沙箱与 seccomp
 
-代码明确设置 `chromiumSandbox: true`，没有 `--no-sandbox` 或自动降级。
+代码默认启用 Chromium 内部沙箱：未设置 `CHROMIUM_SANDBOX` 时为 `true`。配套群晖 Compose 则显式设置 `CHROMIUM_SANDBOX: "false"`，关闭内部沙箱，不要求宿主机加载自定义 seccomp。这是为当前目标 NAS 的兼容性选择，减少了浏览器内部防护，不能称为完整 Chromium 沙箱；服务不会根据启动错误自动切换模式。
+
+非 root、只读根文件系统、`no-new-privileges:true`、`cap_drop: ALL`、内部控制接口鉴权及正常请求的允许域名检查仍保留。配置 ZIP 无需手工部署 profile 文件，镜像 `/app/security/` 仍保留原始及派生 profile、第三方声明和许可，供支持的主机选用。
+
+在支持 Chromium 用户命名空间沙箱及自定义 seccomp 的主机上，可将 `/app/security/seccomp_profile.json` 另行保存为宿主机的 `browser-worker/seccomp_profile.json`，再为浏览器服务配置：
+
+```yaml
+environment:
+  CHROMIUM_SANDBOX: "true"
+security_opt:
+  - no-new-privileges:true
+  - seccomp=./browser-worker/seccomp_profile.json
+```
+
+这段为可选配置，不用于当前不支持自定义 seccomp 的 NAS；其余非 root、权限和卷配置仍沿用完整 Compose。
 
 上游 Playwright 配置原件保存在 `seccomp_profile.upstream.json`：
 
 - 来源：[固定提交的官方文件](https://github.com/microsoft/playwright/blob/ae935a43d9e376e4759548f6b3c6905c7b282333/utils/docker/seccomp_profile.json)
 - SHA-256：`cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849`
 
-实际运行的 `seccomp_profile.json` 由 `scripts/derive-seccomp.py` 生成。相对上述原件只增加一条无 capabilities 条件的 `chroot` 系统调用许可：
+可选的 `seccomp_profile.json` 由 `scripts/derive-seccomp.py` 生成。相对上述原件只增加一条无 capabilities 条件的 `chroot` 系统调用许可：
 
 - SHA-256：`64490b72410a759afb58c9e80b9c3ae314148dc6dfddf7aee740710305133168`。
 - 原配置已有创建用户命名空间所需的 `clone/setns/unshare` 许可。
@@ -55,7 +69,7 @@
 - 新规则允许 Chromium 在它创建的用户命名空间内完成该操作，没有给容器增加任何 capabilities。
 - 没有使用 `SYS_ADMIN`、`privileged`、`seccomp=unconfined` 或宿主机 IPC。
 
-本机 WSL Docker 已验证上述组合可以正常启动 Chromium 沙箱并显示企业微信官方登录二维码。群晖的内核、容器管理器与安全策略仍需实际验证；用户命名空间数量非零只是前提之一。若宿主机不支持，服务会明确失败，不会关闭沙箱后继续运行。
+此前本机 WSL Docker 已验证启用沙箱并加载上述派生配置的组合可以显示企业微信官方登录二维码。当前目标群晖已确认不支持所用自定义 seccomp，因此新版配套 Compose 选择显式关闭内部沙箱；新版本在该 NAS 的实际启动与登录仍需用户验证。用户命名空间数量非零不代表完整沙箱条件已满足；启用模式启动失败时不会自动关闭沙箱。
 
 配置文件许可证见 `THIRD-PARTY-LICENSE.txt`，来源及修改说明见 `THIRD_PARTY_NOTICES.md`。
 
@@ -76,7 +90,7 @@ Cookie 读取限定为适用于 `https://work.weixin.qq.com/wework_admin/frame` 
 
 首次地址固定为企业微信管理后台，控制接口不接受调用方提供的地址。
 
-主页面导航仅允许明确列出的企业微信、微信登录域名。资源请求仅允许列出的腾讯 HTTPS 域名，WebSocket 只允许相应 WSS 地址；拒绝原始 IP、私网 DNS 结果、任意文件地址和非允许目标。TLS 证书验证保持启用。
+正常主页面导航按明确列出的企业微信、微信登录域名检查。Playwright `route` / `routeWebSocket` 对正常资源请求检查腾讯 HTTPS 域名和相应 WSS 地址，并拒绝原始 IP、私网 DNS 结果、任意文件地址和非允许目标。TLS 证书验证保持启用。这些是应用层校验，不是宿主机防火墙，也不能保证浏览器进程遭到利用后仍只访问允许列表。
 
 已观察到的匿名登录资源包括 `work.weixin.qq.com`、`wwcdn.weixin.qq.com` 和安全脚本域名 `js.aq.qq.com`。可选的 `cdn-go.cn/aegis/...` 统计脚本被拒绝，未影响测试中的二维码显示。这里的允许列表不是所有未来登录流程的兼容性保证，企业微信改版后可能需要重新审查具体官方目标。
 
@@ -93,7 +107,7 @@ Cookie 读取限定为适用于 `https://work.weixin.qq.com/wework_admin/frame` 
 | `GET /sessions/:id/cookie` | **仅内部主应用**读取候选 Cookie，不得向用户网页转发 |
 | `DELETE /sessions/:id` | 关闭会话与独立浏览器 |
 
-输入 JSON 请求体最多 16 KiB。文本最多 1024 字符，坐标限制在固定视口内。按键仅允许 Tab、Enter、Backspace、Delete、Escape、方向键、Home、End、Control+A。没有执行脚本、读取本地文件或修改浏览器启动参数的接口。
+输入 JSON 请求体最多 16 KiB。文本最多 1024 字符，坐标限制在固定视口内。按键仅允许 Tab、Shift+Tab、Enter、Backspace、Delete、Escape、方向键、Home、End、Control+A。没有执行脚本、读取本地文件或修改浏览器启动参数的接口。
 
 ## 构建与验证
 
@@ -113,14 +127,14 @@ npm ci --ignore-scripts
 npm test
 ```
 
-17 项测试覆盖鉴权、来源限制、超时与取消、并发启动、输入边界、截图大小、弹窗焦点、Cookie 范围与请求体上限。测试使用虚拟浏览器对象，不涉及真实账号。
+自动化测试覆盖鉴权、来源限制、超时与取消、并发启动、输入边界、截图大小、弹窗焦点、Cookie 范围与请求体上限。测试使用虚拟浏览器对象，不涉及真实账号。
 
 项目根目录可运行：
 
 ```sh
-bash browser-worker/scripts/smoke-container.sh
+CHROMIUM_SANDBOX=false bash browser-worker/scripts/smoke-container.sh
 ```
 
-该验证只打开公开企业微信登录页面，检查沙箱、画面及二维码是否加载，不扫码、不登录账号、不输出 Cookie。测试截图仅保存到本机 `browser-worker/artifacts/`，测试会话关闭后二维码不再可用，不应放进发布包。
+该验证只打开公开企业微信登录页面，检查兼容模式下的画面及二维码是否加载，不扫码、不登录账号、不输出 Cookie；支持沙箱的主机可明确设置 `CHROMIUM_SANDBOX=true` 测试启用模式。通过本机验证不等于群晖实机验证。测试截图仅保存到本机 `browser-worker/artifacts/`，测试会话关闭后二维码不再可用，不应放进发布包。
 
 实际手机号验证、验证码、组织策略及最终真实 Cookie 导入，需要由用户在正式页面中完成联调。

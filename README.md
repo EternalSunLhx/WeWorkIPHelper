@@ -15,7 +15,7 @@
 - 可选群机器人 Webhook 通知和受成员白名单限制的机器人指令。
 - 登录状态检查、清除凭据、管理密码修改、域名验证文件及有界运行日志。
 
-**目前已在本地确认真实账号登录、凭据自动加密保存、应用列表同步，以及单个应用可信 IP 保存接口的成功确认。群晖上的实际运行尚未验证，也尚未独立返回企微管理后台核对该次写入结果。** 本地构建与测试不能替代目标环境验证；首次使用应先手动运行并在企微后台核对，再开启自动更新。
+**目前已在本地确认真实账号登录、凭据自动加密保存、应用列表同步，以及单个应用可信 IP 保存接口的成功确认。目标群晖已确认不支持所用的自定义 seccomp 配置；本版兼容配置关闭 Chromium 内部沙箱，新版本在该 NAS 上的启动和登录仍待用户验证，也尚未独立返回企微管理后台核对该次写入结果。** 首次使用应先手动运行并在企微后台核对，再开启自动更新。
 
 企微登录及应用管理依赖其管理后台网页接口，不是具有稳定兼容承诺的开放 API。接口变化、管理员权限或风控都可能影响功能；本工具不会绕过企微的可信 IP、域名校验、短信验证或登录有效期限制，不能保证登录永久有效。
 
@@ -28,7 +28,7 @@
 | 附件 | 用途 |
 | --- | --- |
 | `weworkiphelper-YYYYMMDD-HHmm-linux-amd64.tar` | 双镜像归档，包含 `weworkiphelper:YYYYMMDD-HHmm` 和 `weworkiphelper-browser:YYYYMMDD-HHmm` |
-| `weworkiphelper-YYYYMMDD-HHmm-synology-amd64.zip` | 群晖部署配置、说明、安全配置及第三方声明；**不包含镜像或用户数据** |
+| `weworkiphelper-YYYYMMDD-HHmm-synology-amd64.zip` | 群晖部署配置、说明及第三方声明；**不包含镜像或用户数据** |
 | `SHA256SUMS` | 同一 Release 中上述 tar、zip 两个文件的 SHA-256 校验值 |
 
 以下文档中的 `YYYYMMDD-HHmm` 均为占位符，请替换为实际下载的版本；从 Release ZIP 解压的 Compose 已填写对应镜像版本。主服务和浏览器服务必须使用同一 Release，不能只升级其中一个。
@@ -77,9 +77,7 @@ sudo docker load -i /实际上传路径/weworkiphelper-YYYYMMDD-HHmm-linux-amd64
 ├── compose.yaml
 ├── README.md
 ├── docs/
-├── browser-worker/
-│   ├── seccomp_profile.json       # 必须保留，宿主机 Docker 需要读取
-│   └── …                        # 随包第三方声明等文件
+├── browser-worker/              # 随包浏览器说明及第三方声明
 └── data/                        # 自行创建，不随部署包分发
     ├── helper.sqlite
     ├── master.key               # 加密密钥，升级和备份必须保留
@@ -97,7 +95,7 @@ sudo chown 1026:100 /volume1/docker/only-office/weworkiphelper/data
 sudo chmod 700 /volume1/docker/only-office/weworkiphelper/data
 ```
 
-把 ZIP 中的 Compose、`browser-worker` 目录和文档复制到项目目录。不要只上传 YAML，也不要把 `seccomp_profile.json` 移到其他位置。
+把 ZIP 中的 Compose 和说明文件复制到项目目录。本版群晖配置不使用自定义 seccomp，无需另外下载或手工部署 profile 文件。
 
 ### 4. 修改 Compose 并创建项目
 
@@ -164,6 +162,7 @@ services:
       TZ: Asia/Shanghai
       BROWSER_WORKER_PORT: "3001"
       BROWSER_CONTROL_KEY_FILE: /run/browser-control/control.key
+      CHROMIUM_SANDBOX: "false" # 群晖兼容模式：显式关闭 Chromium 内部沙箱
     # 仅供主服务在 Docker 网络内访问，不映射宿主机端口。
     expose:
       - "3001"
@@ -178,7 +177,6 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=./browser-worker/seccomp_profile.json # 必须保留此相对路径和文件
     init: true
     stop_grace_period: 30s
     logging:
@@ -192,6 +190,8 @@ volumes:
 ```
 
 `browser-control` 为服务间控制密钥卷，由主服务初始化，浏览器服务只读使用，无需手工填写密钥。不要给浏览器服务增加宿主机端口、Docker socket 或个人浏览器资料挂载。
+
+该 Compose 显式设置 `CHROMIUM_SANDBOX: "false"`，减少了浏览器内部防护，不能描述为完整的 Chromium 沙箱。非 root、只读文件系统、`no-new-privileges`、`cap_drop: ALL` 和正常页面请求的允许域名检查仍保留。代码在未设置此变量时默认启用沙箱；支持所需内核及自定义 seccomp 的主机可改为 `"true"`，再自行添加可选 profile，见 [浏览器服务说明](browser-worker/README.md)。原始、派生 profile 和第三方许可仍保留在镜像 `/app/security/` 中。
 
 在 Container Manager 的“项目”中选择上述目录及 Compose 文件创建项目；或在该目录执行：
 
@@ -275,7 +275,7 @@ sudo docker exec office-weworkiphelper cat /app/data/setup-token
 
 1. 记录实际的数据挂载路径、UID/GID 和 `APP_ORIGIN`，停止旧服务。
 2. 完整备份专用 `data` 目录，包括数据库、可能存在的 WAL/SHM 文件及 **`master.key`**。停机备份避免仅复制运行中数据库造成不一致。
-3. 下载、校验并导入同一新 Release 的 tar；同步更新 ZIP 中的部署文件和安全配置。
+3. 下载、校验并导入同一新 Release 的 tar；同步更新 ZIP 中的部署文件和说明。
 4. 把原有环境值和实际数据路径带入新 Compose，确认两个镜像标签一致，再创建容器。
 5. 检查登录、应用及设置；先手动验证更新结果，再恢复自动任务。
 
@@ -295,7 +295,7 @@ sudo docker exec office-weworkiphelper cat /app/data/setup-token
 | `EACCES`、数据目录不可写 | 核对两个服务的 UID/GID、数据目录所有者及 DSM ACL。主服务需要写入 `/app/data` 和控制密钥卷；不要用开放整个共享目录的权限代替核对。 |
 | 来源不匹配、登录后立即失效 | 核对浏览器协议、域名/IP、端口、`APP_ORIGIN`、反代 Host 和 HTTPS 证书；使用同一个地址重新登录。 |
 | 浏览器服务未启用或无法取得画面 | 确认两个匹配镜像均已导入、主服务健康、浏览器容器运行、共享控制卷及内部服务地址正确。浏览器无需对外开放端口。 |
-| Chromium sandbox / user namespace 错误 | 确认配套 `seccomp_profile.json` 路径、非 root 运行及宿主机内核支持；保留脱敏日志排查，不通过 `privileged` 或关闭沙箱替代原配置。 |
+| 旧配置报自定义 seccomp 不受支持 | 使用本版配套 Compose，确认浏览器服务为 `CHROMIUM_SANDBOX: "false"` 且未添加自定义 seccomp；无需在 NAS 手工放置 profile。支持沙箱的其他主机可按浏览器说明单独配置。 |
 | 已进入企微后台，窗口仍未关闭 | 查看窗口顶部验证阶段，点击“我已完成登录，重新验证”。服务端未确认并保存前，不会把网页跳转当成成功。 |
 | `PUBLIC_IP_UNCONFIRMED` | 尚无至少两个一致的公网 IP 结果，查看检测源错误类别，检查 DNS、HTTPS 及网络出口。 |
 | `PARTIAL_UPDATE` | 已进入企微更新阶段，但至少一个应用保存失败。核对失败应用、权限和受限错误码；失败项不会被本地记录为成功。 |

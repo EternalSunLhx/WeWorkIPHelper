@@ -46,6 +46,8 @@ services:
       TZ: Asia/Shanghai
       BROWSER_WORKER_PORT: "3001"
       BROWSER_CONTROL_KEY_FILE: /run/browser-control/control.key
+      # 群晖兼容模式：关闭 Chromium 内部沙箱；其他容器限制仍保留。
+      CHROMIUM_SANDBOX: "false"
     # 浏览器服务仅供主服务内部访问，不映射到群晖端口。
     expose:
       - "3001"
@@ -60,7 +62,6 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=./browser-worker/seccomp_profile.json
     init: true
     stop_grace_period: 30s
     logging:

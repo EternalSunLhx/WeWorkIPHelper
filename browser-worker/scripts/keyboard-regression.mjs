@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {chromium} from 'playwright-core';
 import {typeRemoteText} from '../src/keyboard.mjs';
 import {WorkerError} from '../src/errors.mjs';
+import {chromiumLaunchOptions,launchModeDetails} from '../src/launch.mjs';
 
 // Entirely synthetic login fields. No WeCom navigation, account, real OTP,
 // verification submission, external requests, or Cookie capture is involved.
@@ -23,11 +24,15 @@ fields.forEach((field,index)=>field.addEventListener('keyup',event=>{
 })();
 </script></html>`;
 
-let browser;
+let browser,browserServer;
+const launchOptions=chromiumLaunchOptions();
 const checks=[];
 try{
  assert.notEqual(process.getuid?.(),0,'Run this regression with the production non-root user');
- browser=await chromium.launch({headless:true,chromiumSandbox:true,timeout:20000});
+ browserServer=await chromium.launchServer({...launchOptions,host:'127.0.0.1',port:0});
+ const noSandboxFlagPresent=browserServer.process().spawnargs.includes('--no-sandbox');
+ assert.equal(noSandboxFlagPresent,!launchOptions.chromiumSandbox,'Actual Chromium flag must match the explicitly requested mode');
+ browser=await chromium.connect(browserServer.wsEndpoint());
  const context=await browser.newContext({viewport:{width:1280,height:800},permissions:[],acceptDownloads:false,serviceWorkers:'block'});
  let requests=0;
  context.on('request',()=>requests++);
@@ -76,6 +81,6 @@ try{
  checks.push('cancellation-stops-remaining-characters');
  assert.equal(requests,0);
  assert.deepEqual(fixtureErrors,[]);
- console.log(JSON.stringify({ok:true,checks,sandbox:true,uid:process.getuid(),networkRequests:requests,actualAccountUsed:false}));
+ console.log(JSON.stringify({ok:true,checks,...launchModeDetails(launchOptions.chromiumSandbox),noSandboxFlagPresent,evidence:'launch-option-and-process-flag',uid:process.getuid(),networkRequests:requests,actualAccountUsed:false}));
  await context.close();
-}finally{await browser?.close()}
+}finally{await browser?.close();await browserServer?.close()}

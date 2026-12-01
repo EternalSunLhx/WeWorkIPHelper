@@ -58,8 +58,10 @@ def release_compose(version: str) -> bytes:
     for image in (f"weworkiphelper:{version}", f"weworkiphelper-browser:{version}"):
         if not re.search(r"^\s*image:\s*" + re.escape(image) + r"\s*$", source, flags=re.MULTILINE):
             raise ValueError("Release Compose image tags do not match the export")
-    if "seccomp=./browser-worker/seccomp_profile.json" not in source:
-        raise ValueError("Release Compose lost the browser sandbox profile")
+    if not re.search(r'^\s*CHROMIUM_SANDBOX:\s*"false"\s*$', source, flags=re.MULTILINE):
+        raise ValueError("Release Compose must explicitly select Chromium compatibility mode")
+    if re.search(r"^\s*-\s*seccomp\s*[=:]", source, flags=re.MULTILINE):
+        raise ValueError("Synology compatibility Compose must not require a Docker seccomp profile")
     return source.encode("utf-8")
 
 
@@ -116,6 +118,7 @@ def build_release(version: str, destination: Path, source_sha: str) -> dict[str,
         "source_commit": source_sha, "source_package_version": json.loads(file_bytes("package.json"))["version"],
         "images": list(outputs), "image_archive": names["image_archive"], "config_archive": names["config_archive"],
         "image_archive_sha256": digest(image_archive),
+        "browser_chromium_sandbox": False, "browser_docker_custom_seccomp": False,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     config_archive = destination / names["config_archive"]
@@ -136,8 +139,8 @@ def build_release(version: str, destination: Path, source_sha: str) -> dict[str,
 
 本次提供三个文件：
 
-- `{names['image_archive']}`：同时包含主服务和带 Chromium 沙箱的浏览器服务镜像。
-- `{names['config_archive']}`：日期标签一致的 Compose、seccomp 配置、README 和许可说明。
+- `{names['image_archive']}`：同时包含主服务和浏览器服务镜像；默认 Compose 明确选择群晖兼容模式。
+- `{names['config_archive']}`：日期标签一致的 Compose、README、可选沙箱配置资料和许可说明。
 - `SHA256SUMS`：前两个文件的 SHA-256 校验值。
 
 下载后先执行 `sha256sum -c SHA256SUMS`，再通过群晖导入镜像，或执行：
@@ -147,8 +150,13 @@ docker load -i {names['image_archive']}
 ```
 
 解压配置 ZIP 到项目目录，按 README 修改 `APP_ORIGIN`、端口、UID/GID 和数据目录，再执行 `docker compose up -d`。
-请保留 `browser-worker/seccomp_profile.json` 的相对路径和浏览器沙箱设置。
-构建已运行现有单元测试、断网主镜像验证及断网 Chromium 键盘/沙箱回归；不包含用户数据、Cookie 或密钥。
+本版群晖配置通过 `CHROMIUM_SANDBOX: "false"` 关闭 Chromium 内部沙箱，并移除 Docker 自定义 seccomp 要求，解决不支持该内核功能时容器无法启动的问题。
+非 root、只读文件系统、`no-new-privileges`、`cap_drop: ALL` 和浏览器服务不映射端口等配置继续保留；它们不能完全替代浏览器内部沙箱。
+镜像内 `/app/security/` 同时保留可选策略与第三方许可，默认部署无需在宿主机提供 seccomp 文件。
+
+已有部署：导入两张新镜像，替换 Compose 中对应日期标签，在浏览器服务 `environment` 加入上述设置，并删除 `security_opt` 下的 `seccomp=...` 那一行；保留原数据路径及密钥，再重新创建容器。
+
+构建已运行现有单元测试、断网主镜像验证，以及兼容模式和沙箱模式的断网 Chromium 键盘回归。群晖实机新版本运行仍需部署后验证；不包含用户数据、Cookie 或密钥。
 """
     (destination / "release-notes.md").write_text(notes, encoding="utf-8", newline="\n")
     return names

@@ -78,16 +78,24 @@ jobs:
           console.log(JSON.stringify({licenseBundle:true,packages:manifest.packages.length,files:count}));
           NODE
 
-      - name: Verify the non-root Chromium sandbox and keyboard without networking
+      - name: Verify Chromium compatibility and sandbox modes without networking
         run: |
           set -euo pipefail
-          check_name="wework-browser-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          trap 'docker rm -f "$check_name" >/dev/null 2>&1 || true' EXIT
-          timeout 180s docker run --rm --name "$check_name" --network none --no-healthcheck \
-            --user 1026:100 --read-only --tmpfs /tmp:size=768m,mode=1777 --shm-size=256m \
+          bash scripts/verify-browser.sh
+
+      - name: Verify the browser image includes matching policy and license files
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --no-healthcheck --user 1026:100 --read-only \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            --security-opt seccomp=browser-worker/seccomp_profile.json \
-            weworkiphelper-browser:1.0.0 node scripts/keyboard-regression.mjs
+            --mount type=bind,src="$PWD/browser-worker",dst=/expected,readonly \
+            --entrypoint node weworkiphelper-browser:1.0.0 --input-type=module - <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const names=['seccomp_profile.json','seccomp_profile.upstream.json','THIRD_PARTY_NOTICES.md','THIRD-PARTY-LICENSE.txt'];
+          for(const name of names)assert.deepEqual(fs.readFileSync('/app/security/'+name),fs.readFileSync('/expected/'+name));
+          console.log(JSON.stringify({browserPolicyAndLicenseCopies:true,files:names.length}));
+          NODE
 
       - name: Export dated images, deployment configuration and checksums
         id: package
