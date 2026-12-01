@@ -1,0 +1,11 @@
+import {randomBytes,createCipheriv,createDecipheriv,createHash,createHmac,scrypt as nodeScrypt,timingSafeEqual} from "node:crypto";
+export function randomToken(){return randomBytes(32).toString("base64url")}
+export function tokenHash(token:string){return createHash("sha256").update(token).digest("hex")}
+export function equalSecret(a:string,b:string){const aa=createHash("sha256").update(a).digest();const bb=createHash("sha256").update(b).digest();return timingSafeEqual(aa,bb)}
+function derive(password:string,salt:Buffer):Promise<Buffer>{return new Promise((resolve,reject)=>nodeScrypt(password,salt,64,{N:32768,r:8,p:1,maxmem:64*1024*1024},(err,key)=>err?reject(err):resolve(key)))}
+export function validPassword(password:unknown):password is string{return typeof password==="string"&&password.length>=12&&password.length<=128&&Buffer.byteLength(password)<=512}
+export async function hashPassword(password:string){const salt=randomBytes(16);const key=await derive(password,salt);return "scrypt-v1$"+salt.toString("base64")+"$"+key.toString("base64")}
+export async function verifyPassword(password:string,encoded:string){try{const [kind,salt,key]=encoded.split("$");if(kind!=="scrypt-v1"||!salt||!key)return false;const expected=Buffer.from(key,"base64");const actual=await derive(password,Buffer.from(salt,"base64"));return expected.length===actual.length&&timingSafeEqual(expected,actual)}catch{return false}}
+export function encryptSecret(key:Buffer,name:string,value:string){const nonce=randomBytes(12);const cipher=createCipheriv("aes-256-gcm",key,nonce);cipher.setAAD(Buffer.from(name));const body=Buffer.concat([cipher.update(value,"utf8"),cipher.final()]);return ["v1",nonce.toString("base64"),cipher.getAuthTag().toString("base64"),body.toString("base64")].join(".")}
+export function decryptSecret(key:Buffer,name:string,value:string){const [version,iv,tag,body]=value.split(".");if(version!=="v1")throw new Error("Unsupported ciphertext");const cipher=createDecipheriv("aes-256-gcm",key,Buffer.from(iv,"base64"));cipher.setAAD(Buffer.from(name));cipher.setAuthTag(Buffer.from(tag,"base64"));return Buffer.concat([cipher.update(Buffer.from(body,"base64")),cipher.final()]).toString("utf8")}
+export function csrfFor(key:Buffer,token:string){return createHmac("sha256",key).update("csrf-v1:"+token).digest("base64url")}

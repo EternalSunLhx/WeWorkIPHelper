@@ -1,0 +1,2 @@
+import {chromium} from "playwright-core";
+try{const browser=await chromium.launch({headless:true,chromiumSandbox:true,timeout:15000});console.log(JSON.stringify({ok:true,sandbox:true}));await browser.close()}catch(error){const lines=String(error).split("\n").filter(x=>x.includes("[err]")&&!x.includes("<launching>"));console.log(JSON.stringify({ok:false,sandbox:true,diagnostics:lines.map(x=>x.replace(/\/[\w.\-/]+/g,"[path]").slice(0,450)).slice(-20)}));process.exitCode=1}

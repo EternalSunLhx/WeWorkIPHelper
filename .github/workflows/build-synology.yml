@@ -1,0 +1,138 @@
+name: Build Synology images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synology-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      image_archive: ${{ steps.package.outputs.image_archive }}
+      config_archive: ${{ steps.package.outputs.config_archive }}
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test the Linux/amd64 images
+        env:
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$SOURCE_URL" --label "org.opencontainers.image.revision=$SOURCE_SHA" --tag weworkiphelper-next:1.0.0 .
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$SOURCE_URL" --label "org.opencontainers.image.revision=$SOURCE_SHA" --tag weworkiphelper-browser:1.0.0 ./browser-worker
+
+      - name: Verify the production app image without external networking
+        run: bash scripts/verify-image.sh
+
+      - name: Verify redistributed production dependency licenses inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --no-healthcheck --user 1026:100 --read-only \
+            --cap-drop ALL --security-opt no-new-privileges:true --entrypoint node \
+            weworkiphelper-next:1.0.0 --input-type=module - <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import {createHash} from 'node:crypto';
+          const root='/app/third-party-notices';
+          const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'));
+          assert.equal(manifest.schemaVersion,1);
+          assert.ok(Array.isArray(manifest.packages)&&manifest.packages.length>0);
+          let count=0;
+          for(const item of manifest.packages){
+            assert.ok(Array.isArray(item.files));
+            for(const entry of item.files){
+              assert.equal(typeof entry.path,'string');
+              assert.equal(path.isAbsolute(entry.path),false);
+              const filename=path.resolve(root,entry.path);
+              assert.ok(filename.startsWith(root+path.sep));
+              const info=fs.lstatSync(filename);
+              assert.ok(info.isFile()&&!info.isSymbolicLink());
+              assert.ok(fs.realpathSync(filename).startsWith(root+path.sep));
+              const bytes=fs.readFileSync(filename);
+              assert.equal(bytes.length,entry.bytes);
+              assert.equal(createHash('sha256').update(bytes).digest('hex'),entry.sha256);
+              count++;
+            }
+          }
+          assert.ok(count>0);
+          console.log(JSON.stringify({licenseBundle:true,packages:manifest.packages.length,files:count}));
+          NODE
+
+      - name: Verify the non-root Chromium sandbox and keyboard without networking
+        run: |
+          set -euo pipefail
+          check_name="wework-browser-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -f "$check_name" >/dev/null 2>&1 || true' EXIT
+          timeout 180s docker run --rm --name "$check_name" --network none --no-healthcheck \
+            --user 1026:100 --read-only --tmpfs /tmp:size=768m,mode=1777 --shm-size=256m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --security-opt seccomp=browser-worker/seccomp_profile.json \
+            weworkiphelper-browser:1.0.0 node scripts/keyboard-regression.mjs
+
+      - name: Export dated images, deployment configuration and checksums
+        id: package
+        run: |
+          set -euo pipefail
+          version="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+          python3 scripts/release-synology.py --version "$version" --source-sha "$GITHUB_SHA"
+
+      - name: Retain the verified release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weworkiphelper-${{ steps.package.outputs.version }}-linux-amd64
+          path: artifacts/release/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.repository == 'EternalSunLhx/WeWorkIPHelper'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download only this run's verified files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: weworkiphelper-${{ needs.build.outputs.version }}-linux-amd64
+          path: release
+
+      - name: Publish the three release assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          IMAGE_ARCHIVE: ${{ needs.build.outputs.image_archive }}
+          CONFIG_ARCHIVE: ${{ needs.build.outputs.config_archive }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]{8}-[0-9]{4}$ ]]
+          [[ "$IMAGE_ARCHIVE" == "weworkiphelper-$VERSION-linux-amd64.tar" ]]
+          [[ "$CONFIG_ARCHIVE" == "weworkiphelper-$VERSION-synology-amd64.zip" ]]
+          sha256sum -c SHA256SUMS
+          gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "WeWorkIPHelper $VERSION" --notes-file release-notes.md --generate-notes \
+            "$IMAGE_ARCHIVE" "$CONFIG_ARCHIVE" SHA256SUMS

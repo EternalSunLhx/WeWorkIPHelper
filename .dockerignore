@@ -1,0 +1,15 @@
+node_modules
+**/node_modules
+.next
+data
+data-local
+**/master.key
+**/control.key
+**/helper.sqlite*
+**/setup-token
+.git
+artifacts
+**/artifacts
+**/test-results
+reference
+*.tsbuildinfo

@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.ico -text
+*.woff2 -text
+browser-worker/seccomp_profile.upstream.json -text
+browser-worker/THIRD-PARTY-LICENSE.txt -text whitespace=cr-at-eol

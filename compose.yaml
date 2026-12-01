@@ -1,0 +1,73 @@
+services:
+  office-weworkiphelper-next:
+    image: weworkiphelper-next:1.0.0
+    container_name: office-weworkiphelper-next
+    restart: always
+    platform: linux/amd64
+    user: "1026:100" # 【按实际环境修改】群晖账号的 UID/GID，使用 id 命令确认
+    environment:
+      TZ: Asia/Shanghai
+      # 【按实际环境修改】必须与浏览器地址完全一致，含协议和非默认端口。
+      # 直连群晖示例；若反代，改为独立管理域名的 https://域名[:端口]。
+      APP_ORIGIN: "http://192.168.1.100:18093"
+      DATA_DIR: /app/data
+      BROWSER_WORKER_URL: http://office-weworkiphelper-browser:3001
+      BROWSER_CONTROL_DIR: /app/browser-control
+    ports:
+      - "18093:3000" # 【可修改】左边是群晖端口，同时修改上面的直连地址
+    volumes:
+      - /volume1/docker/only-office/weworkiphelper-next/data:/app/data
+      - browser-control:/app/browser-control
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  office-weworkiphelper-browser:
+    image: weworkiphelper-browser:1.0.0
+    container_name: office-weworkiphelper-browser
+    restart: always
+    platform: linux/amd64
+    user: "1026:100"
+    depends_on:
+      office-weworkiphelper-next:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      BROWSER_WORKER_PORT: "3001"
+      BROWSER_CONTROL_KEY_FILE: /run/browser-control/control.key
+    # 浏览器服务仅供主服务内部访问，不映射到群晖端口。
+    expose:
+      - "3001"
+    volumes:
+      - browser-control:/run/browser-control:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=768m,mode=1777
+    shm_size: 256m
+    mem_limit: 1536m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./browser-worker/seccomp_profile.json
+    init: true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  browser-control:
